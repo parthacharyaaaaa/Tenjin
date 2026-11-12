@@ -235,13 +235,20 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
             for i in (str(author_id), str(ts.timestamp()))
         )
 
-    async def evict_auth_timestamp_records(self, timestamps: Mapping[int, datetime]):
-        async with self.session_store.pipeline(transaction=True) as pipeline:
-            pipeline.evalsha(
-                self.script_registry.registered_script_hashes[
-                    RedisScriptName.CONDITIONAL_HASH_ENTRY_EVICTION_SCRIPT
-                ],
-                1,
-                self.admin_last_auth_activity_map_name,  # KEYS[1]
-                *self._serialize_auth_activity_timestamps(timestamps),
-            )
+    async def evict_auth_timestamp_records(
+        self, timestamps: Mapping[int, datetime]
+    ) -> None:
+        await self._evaluate_conditional_hash_entry_eviction_script(timestamps)
+
+    async def _evaluate_conditional_hash_entry_eviction_script(
+        self,
+        timestamps: Mapping[int, datetime],
+    ) -> None:
+        await self.session_store.evalsha(
+            self.script_registry.registered_script_hashes[
+                RedisScriptName.CONDITIONAL_HASH_ENTRY_EVICTION_SCRIPT
+            ],
+            1,
+            self.admin_last_auth_activity_map_name,  # KEYS[1]
+            *self._serialize_auth_activity_timestamps(timestamps),
+        )
