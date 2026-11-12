@@ -52,8 +52,8 @@ async def get_admin_session(
     except MissingSessionError as e:
         raise HTTPException(404, str(e)) from e
     except InvalidaSessionError as e:
-        await admin_session_manager.terminate_malformed_session(
-            admin_session_manager.generate_admin_session_name(session_id)
+        await admin_session_manager.terminate_session(
+            admin_session_manager.generate_admin_session_name(session_id), None
         )
         raise HTTPException(401, str(e)) from e
     except Exception as e:

@@ -3,6 +3,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import IntFlag
 from typing import Any, Literal, overload
 
 import pydantic
@@ -18,8 +19,14 @@ from auth_server.datastructures.exceptions.admin import (
     MissingSessionError,
 )
 from auth_server.datastructures.redis.script_names import RedisScriptName
+from auth_server.datastructures.redis.sentinels import ADMIN_ID_NULL_SENTINEL
 from auth_server.models.session import AdminSession
 from auth_server.strings import GENERIC_SESSION_SEPARATOR
+
+
+class ForbiddenStatus(IntFlag):
+    LOCKED = 0b01
+    DELETED = 0b10
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
@@ -37,6 +44,7 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
     admin_last_auth_activity_map_name: str = field(
         default="last_auth_activities", kw_only=True
     )
+    admin_forbidden_mapping_name: str = field(default="forbidden_admins", kw_only=True)
     session_identifier_byte_length: int = field(default=16)
 
     @overload
@@ -65,8 +73,8 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
         try:
             return AdminSession.model_validate(admin_session_dict)
         except pydantic.ValidationError as e:
-            await self.terminate_malformed_session(
-                session_name, admin_id=admin_session_dict.get("admin_id")
+            await self.terminate_session(
+                session_name, admin_session_dict.get("admin_id")
             )
             raise InvalidaSessionError("Invalid session, please login again") from e
 
@@ -165,46 +173,41 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
     async def terminate_session(
         self,
         session_id: str,
-        admin_id: int,
+        admin_id: int | None,
         *,
         termination_timestamp: int | None = None,
+        status_bits: ForbiddenStatus | None = None,
     ) -> None:
         # Technically speaking, the OR on termination_timestamp overrides a value of 0
         # Luckily we do not serve admins from 1st January 1970
-        async with self.session_store.pipeline() as pipeline:
-            pipeline.delete(self.generate_admin_session_name(session_id))
-            pipeline.hdel(self.admin_session_reverse_mapping_name, str(admin_id))
-            pipeline.hset(
-                self.admin_last_auth_activity_map_name,
-                str(admin_id),
-                datetime.fromtimestamp(
-                    termination_timestamp or int(time.time()), tz=UTC
-                ).isoformat(),
-            )
-            await pipeline.execute()
+        keys: list[str] = [
+            self.generate_admin_session_name(session_id),
+            self.admin_session_reverse_mapping_name,
+            self.admin_last_auth_activity_map_name,
+        ]
+        args: list[int] = [
+            admin_id if admin_id is not None else ADMIN_ID_NULL_SENTINEL,
+            termination_timestamp or int(time.time()),
+        ]
+        if status_bits is not None:
+            keys.append(self.admin_forbidden_mapping_name)
+            args.append(status_bits)
 
-    async def terminate_malformed_session(
-        self,
-        session_name: str,
-        *,
-        admin_id: int | None = None,
-        termination_timestamp: int | None = None,
+        await self.session_store.evalsha(
+            self.script_registry.registered_script_hashes[
+                RedisScriptName.ADMIN_SESSION_TERMINATION_SCRIPT
+            ],
+            len(keys),
+            *keys,
+            *args,
+        )
+
+    async def terminate_session_via_object(
+        self, session: AdminSession, *, status_bits: ForbiddenStatus | None = None
     ) -> None:
-        async with self.session_store.pipeline() as pipeline:
-            pipeline.delete(session_name)
-            if admin_id:
-                pipeline.hdel(self.admin_session_reverse_mapping_name, str(admin_id))
-                pipeline.hset(
-                    self.admin_last_auth_activity_map_name,
-                    str(admin_id),
-                    datetime.fromtimestamp(
-                        termination_timestamp or int(time.time()), tz=UTC
-                    ).isoformat(),
-                )
-            await pipeline.execute()
-
-    async def terminate_session_via_object(self, session: AdminSession) -> None:
-        return await self.terminate_session(session.session_id, session.admin_id)
+        return await self.terminate_session(
+            session.session_id, session.admin_id, status_bits=status_bits
+        )
 
     def generate_admin_session_name(self, session_id: str) -> str:
         return self.session_delimiter_symbol.join(
