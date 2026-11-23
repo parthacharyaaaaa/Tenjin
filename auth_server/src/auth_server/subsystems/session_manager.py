@@ -19,14 +19,17 @@ from auth_server.datastructures.exceptions.admin import (
     MissingSessionError,
 )
 from auth_server.datastructures.redis.script_names import RedisScriptName
-from auth_server.datastructures.redis.sentinels import ADMIN_ID_NULL_SENTINEL
+from auth_server.datastructures.redis.sentinels import (
+    SESSION_ID_NULL_SENTINEL,
+)
 from auth_server.models.session import AdminSession
 from auth_server.strings import GENERIC_SESSION_SEPARATOR
 
 
 class ForbiddenStatus(IntFlag):
-    LOCKED = 0b01
-    DELETED = 0b10
+    LOCKED = 0b001
+    DELETED = 0b010
+    SET_UNLOCKED = 0b100
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
@@ -73,9 +76,7 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
         try:
             return AdminSession.model_validate(admin_session_dict)
         except pydantic.ValidationError as e:
-            await self.terminate_session(
-                session_name, admin_session_dict.get("admin_id")
-            )
+            await self.terminate_malformed_session(session_name)
             raise InvalidaSessionError("Invalid session, please login again") from e
 
     @overload
@@ -170,43 +171,40 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
             admin_session, preceding_session_id=session.session_id
         )
 
-    async def terminate_session(
+    async def terminate_admin_session(
         self,
-        session_id: str,
-        admin_id: int | None,
+        admin_id: int,
         *,
+        session_name: str | None = None,
         termination_timestamp: int | None = None,
         status_bits: ForbiddenStatus | None = None,
     ) -> None:
         # Technically speaking, the OR on termination_timestamp overrides a value of 0
         # Luckily we do not serve admins from 1st January 1970
-        keys: list[str] = [
-            self.generate_admin_session_name(session_id),
-            self.admin_session_reverse_mapping_name,
-            self.admin_last_auth_activity_map_name,
-        ]
-        args: list[int] = [
-            admin_id if admin_id is not None else ADMIN_ID_NULL_SENTINEL,
+        await self._evaluate_admin_id_based_session_termination_script(
+            admin_id,
             termination_timestamp or int(time.time()),
-        ]
-        if status_bits is not None:
-            keys.append(self.admin_forbidden_mapping_name)
-            args.append(status_bits)
-
-        await self.session_store.evalsha(
-            self.script_registry.registered_script_hashes[
-                RedisScriptName.ADMIN_SESSION_TERMINATION_SCRIPT
-            ],
-            len(keys),
-            *keys,
-            *args,
+            session_name=session_name,
+            forbidden_status_bits=status_bits,
         )
 
+    async def terminate_malformed_session(self, session_name: str) -> None:
+        await self.session_store.delete(session_name)
+
     async def terminate_session_via_object(
-        self, session: AdminSession, *, status_bits: ForbiddenStatus | None = None
+        self,
+        session: AdminSession,
+        *,
+        status_bits: ForbiddenStatus | None = None,
+        session_name: str | None = None,
+        termination_timestamp: int | None = None,
     ) -> None:
-        return await self.terminate_session(
-            session.session_id, session.admin_id, status_bits=status_bits
+        return await self.terminate_admin_session(
+            session.admin_id,
+            session_name=session_name
+            or self.generate_admin_session_name(session.session_id),
+            status_bits=status_bits,
+            termination_timestamp=termination_timestamp,
         )
 
     def generate_admin_session_name(self, session_id: str) -> str:
@@ -243,8 +241,8 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
     async def _evaluate_conditional_hash_entry_eviction_script(
         self,
         timestamps: Mapping[int, datetime],
-    ) -> None:
-        await self.session_store.evalsha(
+    ) -> Any:
+        return await self.session_store.evalsha(
             self.script_registry.registered_script_hashes[
                 RedisScriptName.CONDITIONAL_HASH_ENTRY_EVICTION_SCRIPT
             ],
@@ -252,3 +250,72 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
             self.admin_last_auth_activity_map_name,  # KEYS[1]
             *self._serialize_auth_activity_timestamps(timestamps),
         )
+
+    async def _evaluate_hash_values_bitwise_or_script(
+        self, admin_id: int, timestamp: int
+    ) -> Any:
+        return await self.session_store.evalsha(
+            self.script_registry.registered_script_hashes[
+                RedisScriptName.HASH_VALUES_BITWISE_OR_SCRIPT
+            ],
+            1,
+            self.admin_forbidden_mapping_name,  # KEYS[1],
+            str(admin_id),
+            timestamp,
+        )
+
+    async def _evaluate_admin_id_based_session_termination_script(
+        self,
+        admin_id: int,
+        timestamp: int,
+        *,
+        session_name: str | None = None,
+        forbidden_status_bits: ForbiddenStatus | None = None,
+    ) -> Any:
+        keys: list[str] = [
+            session_name or SESSION_ID_NULL_SENTINEL,
+            self.admin_session_reverse_mapping_name,
+            self.admin_last_auth_activity_map_name,
+        ]
+        args: list[str | int] = [
+            self.admin_session_name_prefix,
+            GENERIC_SESSION_SEPARATOR,
+            admin_id,
+            timestamp,
+        ]
+
+        if forbidden_status_bits is not None:
+            keys.append(self.admin_forbidden_mapping_name)
+            args.append(forbidden_status_bits)
+
+        return await self.session_store.evalsha(
+            self.script_registry.registered_script_hashes[
+                RedisScriptName.ADMIN_ID_BASED_ADMIN_SESSION_TERMINATION_SCRIPT
+            ],
+            len(keys),
+            *keys,
+            *args,
+        )
+
+    async def _evaluate_admin_mark_status_unlocked_script(self, admin_id: int) -> Any:
+        return await self.session_store.evalsha(
+            self.script_registry.registered_script_hashes[
+                RedisScriptName.ADMIN_MARK_STATUS_UNLOCKED_SCRIPT
+            ],
+            1,
+            self.admin_forbidden_mapping_name,
+            admin_id,
+            ForbiddenStatus.LOCKED,
+            ForbiddenStatus.SET_UNLOCKED,
+        )
+
+    async def get_admin_forbidden_status(self, admin_id: int) -> ForbiddenStatus | None:
+        status: str | None = await self.session_store.hget(  # pyrefly: ignore[not-async, bad-assignment]
+            self.admin_forbidden_mapping_name, str(admin_id)
+        )
+        if status is None:
+            return None
+        return ForbiddenStatus(int(status))
+
+    async def mark_admin_unlocked(self, admin_id: int) -> None:
+        await self._evaluate_admin_mark_status_unlocked_script(admin_id)

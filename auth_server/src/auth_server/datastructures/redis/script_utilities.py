@@ -30,6 +30,7 @@ def format_check_argv_int_pair_template(
 
 _hash_value_bitwise_or_template: Final[LiteralString] = """
 local current = redis.call("HGET", KEYS[status_hashmap_key_index], ARGV[admin_id_argv_index])
+if current then
     local numeric_value = tonumber(current)
     if not numeric_value then
         return redis.error_reply("Non-numeric value found for expected value")

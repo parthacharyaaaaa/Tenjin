@@ -5,7 +5,10 @@ from auth_server.datastructures.redis.script_utilities import (
     format_check_argv_length,
     format_hash_value_bitwise_or_template,
 )
-from auth_server.datastructures.redis.sentinels import ADMIN_ID_NULL_SENTINEL
+from auth_server.datastructures.redis.sentinels import (
+    ADMIN_ID_NULL_SENTINEL,
+    SESSION_ID_NULL_SENTINEL,
+)
 
 CONDITIONAL_HASH_ENTRY_EVICTION_SCRIPT: Final[str] = f"""
     {format_check_argv_length("Expected admin_id/timestamp pairs")}
@@ -36,45 +39,69 @@ HASH_VALUES_BITWISE_OR_SCRIPT: Final[str] = f"""
 """
 
 ### SPECS
+## Usage:
+# Terminate an active session (if found) and update status bits for an admin
 ## KEYS:
-# session_id,
+# session_name or equivalent null-sentinel
 # admin_session_reverse_hashmap,
 # last_auth_records_hashmap,
 # (optional) status_bits_hashmap
 ## ARGV:
+# session_prefix
+# separator
 # admin_id
 # last-auth timestamp
 # (optional) status_bits
-ADMIN_SESSION_TERMINATION_SCRIPT: Final[str] = f"""
-    -- Check for optionally-provided status bits
-    if #KEYS == 4 then
-        if #ARGV ~= 3 then
-            return redis.error_reply("Mismatch in keys and args lists lengths")
-        elif KEYS[2] == {ADMIN_ID_NULL_SENTINEL} then
-            return redis.error_reply("Received status bits but no admin ID")
-        end
+ADMIN_ID_BASED_ADMIN_SESSION_TERMINATION_SCRIPT: Final[str] = f"""
+    if not (ARGV[3] == {ADMIN_ID_NULL_SENTINEL} or KEYS[1] == {
+    SESSION_ID_NULL_SENTINEL
+}) then
+        return redis.error_reply("Must provide atleast session name or admin ID")
+    end
 
-        ARGV[3] = tonumber(ARGV[3]) -- in-place mutation for later usage
-        if not ARGV[3] then
-            return redis.error_reply("Non-numeric status bits supplied")
+    if KEYS[1] == {SESSION_ID_NULL_SENTINEL} then
+        KEYS[1] = redis.call("HGET", KEYS[2], ARGV[3])
+        if KEYS[1] then     -- session found via reverse mapping
+            KEYS[1] = table.concat({{ARGV[1], KEYS[1]}}, ARGV[2])    -- normalize to session_name
         end
     end
 
-    local existing_session = redis.call("HGET", KEYS[1], ARGV[1])
-    if existing_session then
-        redis.call("DEL", KEYS[1])              -- session
-        if KEYS[2] ~= {ADMIN_ID_NULL_SENTINEL} then     -- admin_id supplied
-            redis.call("HDEL", KEYS[2], ARGV[1])    -- admin-session reverse-hashmap
-            redis.call("HSET", KEYS[3], ARGV[1], ARGV[2])    -- Update last-auth timestamps hashmap
-        end
+    if KEYS[1] then
+        redis.call("DEL", KEYS[1])                      -- session
+        redis.call("HDEL", KEYS[2], ARGV[3])            -- admin-session reverse-hashmap
+        redis.call("HSET", KEYS[3], ARGV[3], ARGV[4])   -- Update last-auth timestamps hashmap
     end
     -- status bits, should be set regardless of session existence if provided
-    if #ARGV == 3 then
+    if #ARGV == 5 then
         {
     format_hash_value_bitwise_or_template(
-        status_hashmap_key_index=4, admin_id_argv_index=1, status_flags_argv_index=3
+        status_hashmap_key_index=4, admin_id_argv_index=3, status_flags_argv_index=5
     )
 }
     end
     return true
 """  # nosec B608
+
+## SPECS
+## KEYS:
+# status_bits_hashmap_name
+## ARGV:
+# admin_id
+# lock bit
+# set_unlocked bit
+ADMIN_MARK_STATUS_UNLOCKED_SCRIPT: Final[str] = """
+local current = redis.call("HGET", KEYS[1], ARGV[1])
+if current == nil:
+    current = 0
+end
+
+local numeric_value = tonumber(current)
+if not numeric_value then
+    return redis.error_reply("Non-numeric value found for expected value")
+end
+
+local status_bits = current & ~ARGV[2]      # clear lock_bit
+status_bits = status_bits | ARGV[3]         # add set_unlock bit
+redis.call("HSET", KEYS[1], status_bits)
+return true
+"""
