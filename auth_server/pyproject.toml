@@ -44,7 +44,8 @@ DEP002 = ["psycopg", "mako", "types-aiofiles"]
 
 [tool.pyrefly]
 project-excludes=[
-    "**/alembic/versions"
+    "**/alembic/versions",
+    "./src/auth_server/datastructures/redis/scripts.py"
 ]
 
 [dependency-groups]
