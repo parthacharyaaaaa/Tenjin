@@ -6,12 +6,16 @@ from fastapi import Response
 from fastapi.datastructures import URL
 
 from auth_server.config.app_config import AppConfig
+from auth_server.datastructures.exceptions.admin import (
+    AdminPendingDeletionError,
+    AdminPendingLockError,
+)
 from auth_server.repositories.admin import AdminRepository
 from auth_server.repositories.suspicious_activity import (
     SuspiciousActivityRepository,
     SuspiciousActivityResult,
 )
-from auth_server.subsystems.session_manager import AdminSessionManager
+from auth_server.subsystems.session_manager import AdminSessionManager, ForbiddenStatus
 
 
 def attach_tokens(
@@ -74,3 +78,17 @@ async def report_suspicious_activity(
                 await admin_session_manager.terminate_session_via_object(
                     existing_session
                 )
+
+
+async def raise_on_admin_forbidden_status(
+    session_manager: AdminSessionManager,
+    admin_id: int,
+) -> None:
+    pending_status: (
+        ForbiddenStatus | None
+    ) = await session_manager.get_admin_forbidden_status(admin_id)
+    if pending_status is not None:
+        if pending_status & ForbiddenStatus.DELETED:
+            raise AdminPendingDeletionError(f"Admin (ID: {admin_id}) deleted")
+        if pending_status & ForbiddenStatus.LOCKED:
+            raise AdminPendingLockError(f"Admin (ID: {admin_id}) locked")
