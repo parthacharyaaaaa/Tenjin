@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from typing import Sequence
+from typing import Final, Sequence
 
 from auxillary.data_structures.uow import MultiRepositoryWorkCoordinator
 from fastapi import Response
@@ -15,7 +15,7 @@ from auth_server.repositories.suspicious_activity import (
     SuspiciousActivityRepository,
     SuspiciousActivityResult,
 )
-from auth_server.subsystems.session_manager import AdminSessionManager, ForbiddenStatus
+from auth_server.subsystems.session_manager import AdminSessionManager
 
 
 def attach_tokens(
@@ -70,25 +70,22 @@ async def report_suspicious_activity(
                 > current_time - config.ADMIN.SUSPICIOUS_LOOKBACK_TIME
             )
         ):
-            await admin_repository.set_admin_locked(admin_id, locked=True)
-            if (
-                existing_session
-                := await admin_session_manager.get_admin_session_via_admin_id(admin_id)
-            ):
-                await admin_session_manager.terminate_session_via_object(
-                    existing_session
-                )
+            locking_timestamp: Final[int] = int(datetime.now(UTC).timestamp())
+            await admin_session_manager.terminate_admin_session(
+                admin_id,
+                lock_timestamp=locking_timestamp,
+                termination_timestamp=locking_timestamp,
+            )
 
 
 async def raise_on_admin_forbidden_status(
     session_manager: AdminSessionManager,
     admin_id: int,
 ) -> None:
-    pending_status: (
-        ForbiddenStatus | None
-    ) = await session_manager.get_admin_forbidden_status(admin_id)
-    if pending_status is not None:
-        if pending_status & ForbiddenStatus.DELETED:
-            raise AdminPendingDeletionError(f"Admin (ID: {admin_id}) deleted")
-        if pending_status & ForbiddenStatus.LOCKED:
-            raise AdminPendingLockError(f"Admin (ID: {admin_id}) locked")
+    pending_status: tuple[
+        bool, bool
+    ] = await session_manager.get_admin_forbidden_status(admin_id)
+    if not pending_status[0]:
+        raise AdminPendingDeletionError(f"Admin (ID: {admin_id}) deleted")
+    if not pending_status[1]:
+        raise AdminPendingLockError(f"Admin (ID: {admin_id}) locked")

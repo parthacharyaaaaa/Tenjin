@@ -39,7 +39,7 @@ from auth_server.repositories.admin import (
     AdminRepository,
 )
 from auth_server.repositories.suspicious_activity import SuspiciousActivityRepository
-from auth_server.subsystems.session_manager import AdminSessionManager, ForbiddenStatus
+from auth_server.subsystems.session_manager import AdminSessionManager
 from auth_server.utils.auth_auxillary import (
     raise_on_admin_forbidden_status,
     report_suspicious_activity,
@@ -174,12 +174,12 @@ async def admin_delete(
 
     await raise_on_admin_forbidden_status(admin_session_manager, admin_id)
 
-    deletion_time: Final[datetime] = datetime.now(UTC)
+    deletion_timestamp: Final[int] = int(datetime.now(UTC).timestamp())
     try:
         await admin_session_manager.terminate_admin_session(
             admin_id,
-            status_bits=ForbiddenStatus.DELETED,
-            termination_timestamp=int(deletion_time.timestamp()),
+            termination_timestamp=deletion_timestamp,
+            deletion_timestamp=deletion_timestamp,
         )
     except AdminPendingDeletionError as e:
         raise HTTPException(
@@ -193,7 +193,9 @@ async def admin_delete(
             "message": "Admin deleted",
             "admin_id": admin.id,
             "admin_username": admin.username,
-            "time_deleted": deletion_time.isoformat(),
+            "time_deleted": datetime.fromtimestamp(
+                deletion_timestamp, tz=UTC
+            ).isoformat(),
         }
     )
 
@@ -308,6 +310,7 @@ async def admin_lock(
     ],
 ) -> JSONResponse:
     """Lock a staff admin's account"""
+    lock_timestamp: Final[int] = int(datetime.now(UTC).timestamp())
     admin: AdminPublicResult | None = await admin_repository.get_admin_by_username(
         identification_model.username
     )
@@ -327,18 +330,14 @@ async def admin_lock(
 
     try:
         await admin_session_manager.terminate_admin_session(
-            admin.id, status_bits=ForbiddenStatus.LOCKED
+            admin.id,
+            termination_timestamp=lock_timestamp,
+            lock_timestamp=lock_timestamp,
         )
     except Exception as e:
         raise HTTPException(
             500, f"Failed to lock admin {admin.username} (ID: {admin.id})"
         ) from e
-
-    # Optimistically lock
-    try:
-        await admin_repository.set_admin_locked(admin.id, True)
-    except SQLAlchemyError:
-        pass
 
     try:
         if (
@@ -383,21 +382,14 @@ async def admin_unlock(
             hypermedia=admin_lock_hypermedia(link_builder, locked=False),
         )
 
-    admin_status = await admin_session_manager.get_admin_forbidden_status(admin.id) or 0
-    if admin_status & ForbiddenStatus.DELETED:
+    admin_status: tuple[
+        bool, bool
+    ] = await admin_session_manager.get_admin_forbidden_status(admin.id)
+    if not admin_status[0]:
         raise AdminPendingDeletionError(
             f"Admin {admin.username} is queued for deletion"
         )
-
     await admin_session_manager.mark_admin_unlocked(admin.id)
-
-    # Optimistically set as unlocked
-    try:
-        await admin_repository.set_admin_locked(admin.id, False)
-    except SQLAlchemyError:
-        raise HTTPException(
-            500, f"Failed to unlock admin {admin.username} (ID: {admin.id})"
-        )
 
     return JSONResponse({"message": "Admin unlocked succesfully"})
 

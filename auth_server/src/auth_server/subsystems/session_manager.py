@@ -9,7 +9,7 @@ from typing import Any, Literal, overload
 import pydantic
 from auxillary.data_structures.redis_script_registry import RedisScriptRegistry
 from auxillary.singleton import SingletonMetaclass
-from redis.asyncio.client import Redis
+from redis.asyncio.client import Pipeline, Redis
 from sqlalchemy.util.typing import Final
 
 from auth_server.admin.roles import AdminRole
@@ -27,9 +27,8 @@ from auth_server.strings import GENERIC_SESSION_SEPARATOR
 
 
 class ForbiddenStatus(IntFlag):
-    LOCKED = 0b001
-    DELETED = 0b010
-    SET_UNLOCKED = 0b100
+    SET_UNLOCKED = 0b0
+    LOCKED = 0b1
 
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
@@ -47,7 +46,13 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
     admin_last_auth_activity_map_name: str = field(
         default="last_auth_activities", kw_only=True
     )
-    admin_forbidden_mapping_name: str = field(default="forbidden_admins", kw_only=True)
+    admin_deletion_statuses_mapping_name: str = field(
+        default="admin_deletion_statuses", kw_only=True
+    )
+    admin_lock_statuses_mapping_name: str = field(
+        default="admin_lock_statuses", kw_only=True
+    )
+
     session_identifier_byte_length: int = field(default=16)
 
     @overload
@@ -116,6 +121,9 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
         self, admin_session: AdminSession, *, preceding_session_id: str | None = None
     ) -> tuple[str, str]:
         async with self.session_store.pipeline(transaction=True) as pipeline:
+            self._pipeline_evaluate_raise_on_uninitializable_admin_session_template(
+                admin_session.admin_id, pipeline
+            )
             pipeline.hset(
                 self.generate_admin_session_name(admin_session.session_id),
                 mapping=admin_session.model_dump_redis(),
@@ -177,7 +185,8 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
         *,
         session_name: str | None = None,
         termination_timestamp: int | None = None,
-        status_bits: ForbiddenStatus | None = None,
+        lock_timestamp: int | None = None,
+        deletion_timestamp: int | None = None,
     ) -> None:
         # Technically speaking, the OR on termination_timestamp overrides a value of 0
         # Luckily we do not serve admins from 1st January 1970
@@ -185,7 +194,8 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
             admin_id,
             termination_timestamp or int(time.time()),
             session_name=session_name,
-            forbidden_status_bits=status_bits,
+            lock_timestamp=lock_timestamp,
+            deletion_timestamp=deletion_timestamp,
         )
 
     async def terminate_malformed_session(self, session_name: str) -> None:
@@ -198,13 +208,16 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
         status_bits: ForbiddenStatus | None = None,
         session_name: str | None = None,
         termination_timestamp: int | None = None,
+        lock_timestamp: int | None = None,
+        deletion_timestamp: int | None = None,
     ) -> None:
         return await self.terminate_admin_session(
             session.admin_id,
             session_name=session_name
             or self.generate_admin_session_name(session.session_id),
-            status_bits=status_bits,
             termination_timestamp=termination_timestamp,
+            lock_timestamp=lock_timestamp,
+            deletion_timestamp=deletion_timestamp,
         )
 
     def generate_admin_session_name(self, session_id: str) -> str:
@@ -251,26 +264,14 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
             *self._serialize_auth_activity_timestamps(timestamps),
         )
 
-    async def _evaluate_hash_values_bitwise_or_script(
-        self, admin_id: int, timestamp: int
-    ) -> Any:
-        return await self.session_store.evalsha(
-            self.script_registry.registered_script_hashes[
-                RedisScriptName.HASH_VALUES_BITWISE_OR_SCRIPT
-            ],
-            1,
-            self.admin_forbidden_mapping_name,  # KEYS[1],
-            str(admin_id),
-            timestamp,
-        )
-
     async def _evaluate_admin_id_based_session_termination_script(
         self,
         admin_id: int,
         timestamp: int,
         *,
         session_name: str | None = None,
-        forbidden_status_bits: ForbiddenStatus | None = None,
+        lock_timestamp: int | None = None,
+        deletion_timestamp: int | None = None,
     ) -> Any:
         keys: list[str] = [
             session_name or SESSION_ID_NULL_SENTINEL,
@@ -284,9 +285,13 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
             timestamp,
         ]
 
-        if forbidden_status_bits is not None:
-            keys.append(self.admin_forbidden_mapping_name)
-            args.append(forbidden_status_bits)
+        if lock_timestamp is not None:
+            keys.append(self.admin_lock_statuses_mapping_name)
+            args.append(ForbiddenStatus.LOCKED)
+            args.append(lock_timestamp)
+        if deletion_timestamp is not None:
+            keys.append(self.admin_deletion_statuses_mapping_name)
+            args.append(deletion_timestamp)
 
         return await self.session_store.evalsha(
             self.script_registry.registered_script_hashes[
@@ -303,19 +308,60 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
                 RedisScriptName.ADMIN_MARK_STATUS_UNLOCKED_SCRIPT
             ],
             1,
-            self.admin_forbidden_mapping_name,
+            self.admin_lock_statuses_mapping_name,
             admin_id,
-            ForbiddenStatus.LOCKED,
             ForbiddenStatus.SET_UNLOCKED,
+            GENERIC_SESSION_SEPARATOR,
         )
 
-    async def get_admin_forbidden_status(self, admin_id: int) -> ForbiddenStatus | None:
-        status: str | None = await self.session_store.hget(  # pyrefly: ignore[not-async, bad-assignment]
-            self.admin_forbidden_mapping_name, str(admin_id)
+    def _pipeline_evaluate_raise_on_uninitializable_admin_session_template(
+        self, admin_id: int, pipeline: Pipeline
+    ) -> None:
+        pipeline.evalsha(
+            self.script_registry.registered_script_hashes[
+                RedisScriptName.RAISE_ON_UNINITIALIZABLE_ADMIN_SESSION_TEMPLATE
+            ],
+            2,
+            self.admin_deletion_statuses_mapping_name,
+            self.admin_lock_statuses_mapping_name,
+            admin_id,
+            ForbiddenStatus.LOCKED,
+            GENERIC_SESSION_SEPARATOR,
         )
-        if status is None:
-            return None
-        return ForbiddenStatus(int(status))
+
+    async def get_admin_forbidden_status(self, admin_id: int) -> tuple[bool, bool]:
+        async with self.session_store.pipeline(transaction=False) as pipeline:
+            pipeline.hget(self.admin_deletion_statuses_mapping_name, admin_id)
+            pipeline.hget(self.admin_lock_statuses_mapping_name, admin_id)
+            result: list[str | None] = await pipeline.execute()
+        return (
+            bool(result[0]),
+            False if not result[1] else bool(ForbiddenStatus(int(result[1]))),
+        )
 
     async def mark_admin_unlocked(self, admin_id: int) -> None:
         await self._evaluate_admin_mark_status_unlocked_script(admin_id)
+
+    @staticmethod
+    def _transform_concatenated_lock_status_to_bool(
+        concatenated_lock_status: str,
+    ) -> bool:
+        return bool(
+            ForbiddenStatus(
+                int(concatenated_lock_status.split(GENERIC_SESSION_SEPARATOR)[0])
+            )
+        )
+
+    async def get_admin_statuses(self) -> tuple[dict[str, datetime], dict[str, bool]]:
+        async with self.session_store.pipeline(transaction=False) as pipeline:
+            pipeline.hgetall(self.admin_deletion_statuses_mapping_name)
+            pipeline.hgetall(self.admin_lock_statuses_mapping_name)
+            result: list[dict[str, Any]] = await pipeline.execute()
+        result[0] = {
+            k: datetime.fromtimestamp(int(v), tz=UTC) for k, v in result[0].items()
+        }
+        result[1] = {
+            k: self._transform_concatenated_lock_status_to_bool(v)
+            for k, v in result[1].items()
+        }
+        return (result[0], result[1])
