@@ -3,7 +3,7 @@ import logging
 import os
 import traceback
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator, Final, Mapping
+from typing import Any, AsyncGenerator, Final, Mapping
 
 from auxillary.data_structures.locks.lock import (
     BasicLockContext,
@@ -39,7 +39,11 @@ from auth_server.repositories.keydata import (
     KeydataRepository,
 )
 from auth_server.routers import RouterName, URLPrefix
-from auth_server.scripts.writeback import coordinated_admin_auth_time_writeback
+from auth_server.scripts.writeback import (
+    coordinated_admin_auth_time_writeback,
+    coordinated_admin_deletion_writeback,
+    coordinated_admin_lock_statuses_writeback,
+)
 from auth_server.strings import SyncedStoreCommandStrings
 from auth_server.subsystems.key_manager import (
     KeyLifecycleManager,
@@ -160,6 +164,39 @@ async def slave_bootup(
 
 
 @asynccontextmanager
+async def background_tasks_lifecycle() -> AsyncGenerator[None]:
+    tasks: Final[list[asyncio.Task[Any]]] = [
+        asyncio.create_task(
+            coordinated_admin_auth_time_writeback(
+                get_database_session_maker(),
+                get_admin_session_manager(),
+                get_distributed_lock_factory(),
+                get_app_config().ADMIN,
+            )
+        ),
+        asyncio.create_task(
+            coordinated_admin_deletion_writeback(
+                get_database_session_maker(),
+                get_admin_session_manager(),
+                get_distributed_lock_factory(),
+                get_app_config().ADMIN,
+            )
+        ),
+        asyncio.create_task(
+            coordinated_admin_lock_statuses_writeback(
+                get_database_session_maker(),
+                get_admin_session_manager(),
+                get_distributed_lock_factory(),
+                get_app_config().ADMIN,
+            )
+        ),
+    ]
+    yield
+    for task in tasks:
+        await cancel_and_await_task(task)
+
+
+@asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     pid: Final[int] = os.getpid()
 
@@ -194,14 +231,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         )
 
     lifecycle_manager.start_token_manager_polling()
-    admin_auth_writeback_task: Final[asyncio.Task[None]] = asyncio.create_task(
-        coordinated_admin_auth_time_writeback(
-            get_database_session_maker(),
-            get_admin_session_manager(),
-            get_distributed_lock_factory(),
-            get_app_config().ADMIN,
-        )
-    )
-    yield
+    async with background_tasks_lifecycle():
+        yield
     await lifecycle_manager.stop_token_manager_polling()
-    await cancel_and_await_task(admin_auth_writeback_task)
