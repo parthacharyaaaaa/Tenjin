@@ -246,6 +246,16 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
             for i in (str(author_id), str(ts.timestamp()))
         )
 
+    @staticmethod
+    def _serialize_admin_lock_statuses_timestamps(
+        updates: Mapping[int, datetime],
+    ) -> tuple[str, ...]:
+        return tuple(
+            i
+            for author_id, ts in updates.items()
+            for i in (str(author_id), str(ts.timestamp()))
+        )
+
     async def evict_auth_timestamp_records(
         self, timestamps: Mapping[int, datetime]
     ) -> None:
@@ -314,6 +324,30 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
             GENERIC_SESSION_SEPARATOR,
         )
 
+    async def _evaluate_admin_deletion_timestamp_eviction_script(
+        self, deletion_timestamps: Mapping[int, datetime]
+    ) -> Any:
+        return await self.session_store.evalsha(
+            self.script_registry.registered_script_hashes[
+                RedisScriptName.CONDITIONAL_DELETION_TIMESSTAMPS_HASH_ENTRY_EVICTION_SCRIPT
+            ],
+            1,
+            self.admin_deletion_statuses_mapping_name,
+            *self._serialize_auth_activity_timestamps(deletion_timestamps),
+        )
+
+    async def _evaluate_admin_lock_statuses_eviction_script(
+        self, lock_status_updates: Mapping[str, str]
+    ) -> Any:
+        return await self.session_store.evalsha(
+            self.script_registry.registered_script_hashes[
+                RedisScriptName.CONDITIONAL_LOCK_STATUSES_EVICTION_HASH_ENTRY_EVICTION_SCRIPT
+            ],
+            1,
+            self.admin_lock_statuses_mapping_name,
+            *tuple(j for i in lock_status_updates.items() for j in i),  # unwrap
+        )
+
     def _pipeline_evaluate_raise_on_uninitializable_admin_session_template(
         self, admin_id: int, pipeline: Pipeline
     ) -> None:
@@ -343,14 +377,13 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
         await self._evaluate_admin_mark_status_unlocked_script(admin_id)
 
     @staticmethod
-    def _transform_concatenated_lock_status_to_bool(
-        concatenated_lock_status: str,
-    ) -> bool:
-        return bool(
-            ForbiddenStatus(
-                int(concatenated_lock_status.split(GENERIC_SESSION_SEPARATOR)[0])
-            )
-        )
+    def transform_concatenated_lock_status_to_bool(
+        lock_statuses: dict[str, str],
+    ) -> dict[int, bool]:
+        return {
+            int(k): bool(ForbiddenStatus(int(v.split(GENERIC_SESSION_SEPARATOR)[0])))
+            for k, v in lock_statuses.items()
+        }
 
     async def get_admin_statuses(self) -> tuple[dict[str, datetime], dict[str, bool]]:
         async with self.session_store.pipeline(transaction=False) as pipeline:
@@ -365,3 +398,27 @@ class AdminSessionManager(metaclass=SingletonMetaclass):
             for k, v in result[1].items()
         }
         return (result[0], result[1])
+
+    async def get_admin_deletion_timestamps(self) -> dict[int, datetime]:
+        deletion_timestamps: dict[str, str] = await self.session_store.hgetall(
+            self.admin_deletion_statuses_mapping_name
+        )  # pyrefly: ignore[bad-assignment]
+        return {
+            int(k): datetime.fromtimestamp(int(v), tz=UTC)
+            for k, v in deletion_timestamps.items()
+        }
+
+    async def get_admin_lock_statuses(self) -> dict[str, str]:
+        return await self.session_store.hgetall(self.admin_lock_statuses_mapping_name)  # pyrefly: ignore[bad-assignment, bad-return]
+
+    async def trim_processed_deletion_timestamps(
+        self, deletion_tiemstamps: Mapping[int, datetime]
+    ) -> None:
+        return await self._evaluate_admin_deletion_timestamp_eviction_script(
+            deletion_tiemstamps
+        )
+
+    async def trim_processed_lock_statuses(
+        self, lock_statuses: Mapping[str, str]
+    ) -> None:
+        return await self._evaluate_admin_lock_statuses_eviction_script(lock_statuses)

@@ -26,6 +26,38 @@ CONDITIONAL_HASH_ENTRY_EVICTION_SCRIPT: Final[str] = f"""
     return deleted
 """
 
+CONDITIONAL_DELETION_TIMESSTAMPS_HASH_ENTRY_EVICTION_SCRIPT: Final[str] = f"""
+    {format_check_argv_length("Expected admin_id/timestamp pairs")}
+    {format_check_argv_int_pair_template("Invalid timestamp")}
+    local deleted = 0
+    for index = 1, #ARGV, 2 do
+        local current = redis.call("HGET", KEYS[1], ARGV[index])
+        if current then
+            local numeric_value = tonumber(current)
+            if numeric_value and numeric_value == tonumber(ARGV[index + 1]) then
+                redis.call("HDEL", KEYS[1], ARGV[index])
+                deleted++
+            end
+        end
+    end
+    return deleted
+"""
+
+
+CONDITIONAL_LOCK_STATUSES_EVICTION_HASH_ENTRY_EVICTION_SCRIPT: Final[str] = f"""
+    {format_check_argv_length("Expected admin_id/timestamp pairs")}
+    local deleted = 0
+    for index = 1, #ARGV, 2 do
+        local current = redis.call("HGET", KEYS[1], ARGV[index])
+        if current then
+            if current == tonumber(ARGV[index + 1]) then
+                redis.call("HDEL", KEYS[1], ARGV[index])
+                deleted++
+            end
+        end
+    end
+    return deleted
+"""
 
 HASH_VALUES_BITWISE_OR_SCRIPT: Final[str] = f"""
     {format_check_argv_length("Expected hash-key/bits pairs")}
