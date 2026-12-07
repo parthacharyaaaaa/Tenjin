@@ -125,6 +125,18 @@ class KeyConfigModel(BaseModel):
     ]
 
 
+class WritebackConfig(BaseModel):
+    MAX_INTERVAL: timedelta_ms
+    MIN_INTERVAL: timedelta_ms
+    LOCK_DURATION: timedelta_ms
+    LOCK_VALUE: Annotated[str, Field(default="1"), BeforeValidator(lambda x: x.strip())]
+    LOCK_NAME: Annotated[
+        str,
+        Field(default="__LOCK_VALUE__"),
+        BeforeValidator(lambda x: x.strip()),
+    ]
+
+
 class AdminConfigModel(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -134,16 +146,14 @@ class AdminConfigModel(BaseModel):
     ADMIN_SESSION_DURATION: timedelta_s
     REVIVAL_DIGEST_LENGTH: Annotated[int, Field(ge=1)]
 
-    LATEST_AUTH_ACTIIVTY_WRITEBACK_MAX_INTERVAL: timedelta_ms
-    LATEST_AUTH_ACTIIVTY_WRITEBACK_MIN_INTERVAL: timedelta_ms
-    LATEST_AUTH_ACTIIVTY_WRITEBACK_LOCK_DURATION: timedelta_ms
-    LATEST_AUTH_ACTIIVTY_WRITEBACK_LOCK_VALUE: Annotated[
-        str, Field(default="1"), BeforeValidator(lambda x: x.strip())
+    LATEST_AUTH_ACTIVITY_WRITEBACK_CONFIG: Annotated[
+        WritebackConfig, Field(alias="latest_auth_activity_writeback")
     ]
-    LATEST_AUTH_ACTIIVTY_WRITEBACK_LOCK_NAME: Annotated[
-        str,
-        Field(default="__AUTH_ACTIVITY_WRITEBACK_LOCK__"),
-        BeforeValidator(lambda x: x.strip()),
+    ADMIN_DELETION_WRITEBACK_CONFIG: Annotated[
+        WritebackConfig, Field(alias="admin_deletion_writeback")
+    ]
+    ADMIN_LOCK_STATUS_UPDATION_WRITEBACK_CONFIG: Annotated[
+        WritebackConfig, Field(alias="admin_lock_status_updation_writeback")
     ]
 
 
