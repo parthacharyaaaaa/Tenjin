@@ -40,7 +40,7 @@ class InboxRepository(AbstractWorkRepository):
             text(
                 "SELECT pg_try_advisory_xact_lock(:namespace, :lock_value) AS lock_set;"
             ),
-            {"namespace": namespace, "lock": lock},
+            {"namespace": namespace, "lock_value": lock},
         )
 
     async def insert_into_inbox(

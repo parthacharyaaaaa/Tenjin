@@ -7,5 +7,5 @@ class AntiSingletonMixin:
         if issubclass(type(cls), SingletonMetaclass):
             raise TypeError(
                 "Singleton metaclass detected for non-singleton "
-                "enforced class {cls.__name__}"
+                f"enforced class {cls.__name__}"
             )
