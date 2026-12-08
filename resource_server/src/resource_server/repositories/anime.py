@@ -2,9 +2,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
-from auxillary.singleton import SingletonMetaclass
+from auxillary.data_structures.repository import AbstractWorkRepository
 from sqlalchemy import ColumnElement, Row, UnaryExpression, and_, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from resource_server.datastructures.requests import SortOption
 from resource_server.models.data_transport.anime import AnimeResult
@@ -17,12 +17,10 @@ from resource_server.models.database import (
 )
 
 
-@dataclass(slots=True, weakref_slot=True)
-class AnimeRepository(metaclass=SingletonMetaclass):
-    session_maker: async_sessionmaker[AsyncSession]
-
+@dataclass(slots=True)
+class AnimeRepository(AbstractWorkRepository):
     async def get_anime(self, anime_id: int) -> AnimeResult | None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             anime: Anime | None = (
                 await session.execute(select(Anime).where(Anime.id_ == anime_id))
             ).scalar_one_or_none()
@@ -70,7 +68,7 @@ class AnimeRepository(metaclass=SingletonMetaclass):
                 await session.close()
 
     async def check_subscription(self, anime_id: int, user_id: int) -> bool:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             subscription: AnimeSubscription | None = (
                 await session.execute(
                     select(AnimeSubscription).where(
@@ -103,7 +101,7 @@ class AnimeRepository(metaclass=SingletonMetaclass):
     async def get_animes_details(
         self, anime_ids: Sequence[int]
     ) -> tuple[dict[int, list[Genre]], dict[int, list[StreamLink]]]:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             genres_result: list[Row[tuple[int, Genre]]] = list(
                 (
                     await session.execute(
@@ -147,7 +145,7 @@ class AnimeRepository(metaclass=SingletonMetaclass):
         animes: list[Anime] = []
         stream_links: list[StreamLink] = []
         anime_genres: dict[int, list[Genre]] = {}
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             if genres:
                 animes = list(
                     (await session.execute(select(Anime).where(and_(*where_clauses))))
@@ -216,7 +214,7 @@ class AnimeRepository(metaclass=SingletonMetaclass):
         if sort_option == SortOption.ASCENDING:
             order_clause = AnimeSubscription.time_subscribed.asc
 
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             animes: list[Anime] = list(
                 (
                     await session.execute(
