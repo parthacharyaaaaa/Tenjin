@@ -14,6 +14,7 @@ class SideEffectType(StrEnum):
 class EventLiteral(StrEnum):
     """Table and column names for event table"""
 
+    INBOX_EVENTS_TABLE_NANE = "inbox_events"
     EVENTS_TABLE_NAME = "stream_events"
     EVENT_ID_COLUMN_NAME = "event_id"
     EVENT_TIMESTAMP_COLUMN_NAME = "acknowledgement_time"

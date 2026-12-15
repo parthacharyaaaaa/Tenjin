@@ -2,6 +2,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from auxillary.mixins.transactional_boxes.auxillary import (
+    LeasedRetriedProcessingMixin,
+    t_table_args,
+)
+from auxillary.mixins.transactional_boxes.transactional_boxes import (
+    TransactionalBoxDeadLetterMixin,
+    TransactionalBoxMixin,
+)
 from resource_auxillary.datastructures.database import (
     AssociationColumnLiteral,
     DeadLetterQueueLiteral,
@@ -11,6 +19,8 @@ from resource_auxillary.datastructures.database import (
     SideEffectsTables,
     StrongEntity,
 )
+from resource_auxillary.models.events.enums import InboxErrorType, InboxEventSubType
+from resource_auxillary.strings import EventName
 from sqlalchemy import (
     CheckConstraint,
     ForeignKey,
@@ -19,14 +29,18 @@ from sqlalchemy import (
     or_,
 )
 from sqlalchemy.dialects.postgresql import BYTEA, JSONB, TIMESTAMP
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, declared_attr, mapped_column
 from sqlalchemy.sql import func, text
+from sqlalchemy.sql.schema import ForeignKeyConstraint, Index, PrimaryKeyConstraint
 from sqlalchemy.types import BIGINT, BOOLEAN, INTEGER, SMALLINT, TEXT, VARCHAR
 
 from resource_server.config import database_constants
 from resource_server.config.constants import EMAIL_PATTERN
 from resource_server.models.database_enums import (
     ADMIN_ROLES,
+    EVENT_NAME,
+    INBOX_ERROR_TYPE,
+    INBOX_EVENT_SUBTYPE,
     REPORT_TAGS,
     AdminRoles,
     ReportTags,
@@ -639,6 +653,90 @@ class Comment(SoftEventDeletionMixin, Base):
     )
 
 
+class InboxEvent(TransactionalBoxMixin, Base):
+    __tablename__ = EventLiteral.INBOX_EVENTS_TABLE_NANE
+
+    event_type: Mapped[EventName] = mapped_column(EVENT_NAME, nullable=False)
+
+    @classmethod
+    def implementational_constraints(cls) -> t_table_args:
+        return (Index("ix_event_type", cls.event_type, cls.added_at),)
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(cls) -> t_table_args:  # pyrefly: ignore[bad-override]
+        return cls.table_constraints() + cls.implementational_constraints()
+
+
+class EventDelivery(LeasedRetriedProcessingMixin, Base):
+    __tablename__ = "event_deliveries"
+    message_id: Mapped[int] = mapped_column(
+        BIGINT,
+        ForeignKey(f"{InboxEvent.__tablename__}.{InboxEvent.message_id.name}"),
+        autoincrement=False,
+    )
+
+    # Overriding VARCHAR with INBOX_EVENT_SUBTYPE psql enum for type narrowing
+    subscriber_type: Mapped[InboxEventSubType] = mapped_column(
+        INBOX_EVENT_SUBTYPE, nullable=False
+    )
+
+    @classmethod
+    def implementation_constraints(cls) -> t_table_args:
+        return (
+            PrimaryKeyConstraint(cls.subscriber_type, cls.message_id),
+            Index(
+                "ix_processed",
+                cls.message_id,
+                postgresql_where=(cls.processed_at.isnot(None)),
+            ),
+        )
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(cls) -> t_table_args:  # pyrefly: ignore[bad-override]
+        return cls.implementation_constraints() + cls.constraints()
+
+
+class InboxDeadLetter(TransactionalBoxDeadLetterMixin, Base):
+    __tablename__ = "inbox_dead_letter"
+
+    # Override with narrowed InboxErrorTypes StrEnum
+    error_type: Mapped[InboxErrorType] = mapped_column(
+        INBOX_ERROR_TYPE,
+        nullable=False,
+        server_default=InboxErrorType.GENERAL_PROCESSING_ERROR,
+    )
+    # Override with narrowed EventSubtype StrEnum
+    event_type: Mapped[InboxEventSubType] = mapped_column(
+        INBOX_EVENT_SUBTYPE, nullable=False
+    )
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(cls) -> t_table_args:  # pyrefly: ignore[bad-override]
+        # Composite index on last_attempt to sort by ascending order
+        implementation_constraints: t_table_args = (
+            Index(
+                "ix_event_type",
+                cls.event_type,
+                cls.last_attempt,
+                postgresql_where=(cls.event_type.isnot(None)),
+            ),
+            Index("ix_error_type", cls.error_type, cls.last_attempt),
+            ForeignKeyConstraint(
+                ["event_type", "message_id"],
+                [
+                    f"{EventDelivery.__tablename__}.subscriber_type",
+                    f"{EventDelivery.__tablename__}.message_id",
+                ],
+                name="fk_inbox_dead_letter_delivery",
+            ),
+        )
+        return implementation_constraints + cls.table_constraints()
+
+
+### MODELS BELOW THIS COMMENT ARE TO BE PHASED OUT
 class StreamEvent(EventTableMixin, Base):
     __tablename__ = EventLiteral.EVENTS_TABLE_NAME
 
