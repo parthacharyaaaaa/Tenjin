@@ -29,6 +29,16 @@ class CounterUpdate(BaseModel):
         }
 
 
+class DownstreamDeletion(BaseModel):
+    mode_config = ConfigDict(frozen=True)
+
+    parent_primary_key: int
+    parent_relation_name: str
+    parent_relation_referred_column: str
+    orphaned_relation_name: str
+    orphaned_relation_referral_column: str
+
+
 class IntentUpdate(BaseModel):
     model_config = ConfigDict(frozen=True)
 

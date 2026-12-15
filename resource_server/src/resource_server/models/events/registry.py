@@ -5,7 +5,15 @@ from resource_auxillary.strings import EventName
 
 from resource_server.models.database import Anime, Comment, Forum, Post, User
 from resource_server.models.events._constants import NULL_COUNTER_INTEGER_DATA_SENTINEL
+from resource_server.models.events.data_classes import (
+    ForumDownstreamCommentDeletionData,
+    ForumDownstreamPostDeletionData,
+    PostDownstreamCommentDeletionData,
+    UserDownstreamCommentDeletionData,
+    UserDownstreamPostDeletionData,
+)
 from resource_server.models.events.typing import (
+    t_downstream_deletion_data_mapping_type,
     t_event_counter_update_data_mapping_type,
 )
 
@@ -47,4 +55,21 @@ EVENT_COUNTER_UPDATE_DATA_MAPPING: Final[t_event_counter_update_data_mapping_typ
             ),
         }
     )
+)
+
+
+EVENT_DOWNSTREAM_DELETION_DATA_MAPPING: Final[
+    t_downstream_deletion_data_mapping_type
+] = MappingProxyType(
+    {
+        EventName.POST_DELETE: (PostDownstreamCommentDeletionData,),
+        EventName.FORUM_DELETE: (
+            ForumDownstreamPostDeletionData,
+            ForumDownstreamCommentDeletionData,
+        ),
+        EventName.USER_CLEANUP: (
+            UserDownstreamCommentDeletionData,
+            UserDownstreamPostDeletionData,
+        ),
+    }
 )

@@ -1,13 +1,25 @@
 from types import MappingProxyType
-from typing import Protocol
+from typing import Literal, Protocol
 
 from resource_auxillary.events import CounterUpdate
 from resource_auxillary.strings import EventName
 from sqlalchemy.orm import InstrumentedAttribute
 
+from resource_server.models.database import Comment, Forum, Post, User
+from resource_server.models.events.data_classes import DownstreamDeletionData
+
 type t_counter_update_data = tuple[tuple[InstrumentedAttribute[int], int], ...]
 type t_event_counter_update_data_mapping_type = MappingProxyType[
     EventName, t_counter_update_data
+]
+type t_downstream_deletion_data = tuple[DownstreamDeletionData, ...]
+type t_downstream_deletion_data_mapping_type = MappingProxyType[
+    EventName, t_downstream_deletion_data
+]
+type t_deletable_entity = Post | User | Comment | Forum
+type t_deletable_parent_entity = Post | User | Forum
+type t_deletion_events = Literal[
+    EventName.POST_DELETE, EventName.FORUM_DELETE, EventName.USER_CLEANUP
 ]
 
 
