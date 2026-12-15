@@ -17,14 +17,12 @@ from resource_auxillary.strings import (
 class CounterUpdate(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    counter_group: str
     cache_key: str  # Cache entry whose counter needs to be updated
     field_name: str  # Field name of cache entry to update with flushed delta
     delta: int
 
     def __cache_repr__(self) -> dict[FieldT, EncodableT]:
         return {
-            "counter_group": self.counter_group,
             "cache_key": self.cache_key,
             "field_name": self.field_name,
             "delta": self.delta,
