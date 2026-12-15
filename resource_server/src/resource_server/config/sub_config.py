@@ -130,7 +130,6 @@ class JWKSConfig(BaseModel):
     JWKS_UPDATE_LISTENER_GROUP_NAME: Annotated[
         str, Field(frozen=True, default="jwks_updation")
     ]
-    JWKS_UPDATE_LIST_NAME: str
 
     KEY_ANNOUNCEMENT_DURATION: timedelta_s
     MAX_GLOBAL_MAPPING_POLLS: Annotated[int, Field(ge=1)]
