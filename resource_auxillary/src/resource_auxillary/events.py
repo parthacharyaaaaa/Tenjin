@@ -14,19 +14,20 @@ from resource_auxillary.strings import (
 )
 
 
-class CounterUpdate(BaseModel):
+class BasicCounterUpdate(BaseModel):
     model_config = ConfigDict(frozen=True)
 
-    cache_key: str  # Cache entry whose counter needs to be updated
     field_name: str  # Field name of cache entry to update with flushed delta
     delta: int
 
-    def __cache_repr__(self) -> dict[FieldT, EncodableT]:
-        return {
-            "cache_key": self.cache_key,
-            "field_name": self.field_name,
-            "delta": self.delta,
-        }
+
+class CacheCounterUpdate(BasicCounterUpdate):
+    cache_key: str  # Cache entry whose counter needs to be updated
+
+
+class DatabaseCounterUpdate(BasicCounterUpdate):
+    primary_key: int
+    relation_name: str
 
 
 class DownstreamDeletion(BaseModel):
@@ -72,7 +73,9 @@ class CacheUpdate(BaseModel):
 
 
 class CacheSideEffects(BaseModel):
-    counter_updates: Annotated[tuple[CounterUpdate, ...], Field(default_factory=tuple)]
+    counter_updates: Annotated[
+        tuple[CacheCounterUpdate, ...], Field(default_factory=tuple)
+    ]
     intent_updates: Annotated[tuple[IntentUpdate, ...], Field(default_factory=tuple)]
     cache_invalidations: Annotated[
         tuple[CacheUpdate, ...], Field(default_factory=tuple)

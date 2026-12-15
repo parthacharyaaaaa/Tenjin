@@ -1,6 +1,12 @@
-from pydantic import dataclasses
+from typing import Annotated, Self
 
-from resource_server.models.database import Comment, Forum, Post, User
+from pydantic import dataclasses
+from pydantic.config import ConfigDict
+from pydantic.functional_validators import BeforeValidator
+from pydantic.main import BaseModel
+from sqlalchemy.orm.attributes import InstrumentedAttribute
+
+from resource_server.models.database import Base, Comment, Forum, Post, User
 from resource_server.models.events.utils import (
     derive_sqla_instrumented_attribute_column_name,
     derive_sqla_relation_name,
@@ -15,9 +21,29 @@ class DownstreamDeletionData:
     orphaned_relation_referral_column: str
 
 
-@dataclasses.dataclass(slots=True, frozen=True, validate_on_init=True, kw_only=True)
-class PreparedDownstreamDeletionData(DownstreamDeletionData):
-    parent_relation_primary_key: int
+class CounterUpdateData(BaseModel):
+    config_dict = ConfigDict(frozen=True)
+
+    relation_name: str
+    counter_field_name: Annotated[
+        str, BeforeValidator(derive_sqla_instrumented_attribute_column_name)
+    ]
+    delta: int
+
+    @classmethod
+    def construct_predefined_instance(
+        cls,
+        relation: type[Base],
+        counter_column: InstrumentedAttribute[int],
+        delta: int,
+    ) -> Self:
+        return cls(
+            relation_name=derive_sqla_relation_name(relation),
+            counter_field_name=derive_sqla_instrumented_attribute_column_name(
+                counter_column
+            ),
+            delta=delta,
+        )
 
 
 PostDownstreamCommentDeletionData = DownstreamDeletionData(
