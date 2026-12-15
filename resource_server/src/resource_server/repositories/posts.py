@@ -2,9 +2,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from auxillary.singleton import SingletonMetaclass
+from auxillary.data_structures.repository import AbstractWorkRepository
 from sqlalchemy import Row, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from resource_server.datastructures.requests import SortOption
 from resource_server.models.data_transport.posts import PostResult
@@ -12,12 +11,10 @@ from resource_server.models.database import Post, PostReport, PostSave, PostVote
 from resource_server.models.database_enums import ReportTags
 
 
-@dataclass(slots=True, weakref_slot=True)
-class PostRepository(metaclass=SingletonMetaclass):
-    session_maker: async_sessionmaker[AsyncSession]
-
+@dataclass(slots=True)
+class PostRepository(AbstractWorkRepository):
     async def get_post(self, post_id: int) -> PostResult | None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             result: Row[tuple[Post, str]] | None = (
                 await session.execute(
                     select(Post, User.username)
@@ -47,11 +44,10 @@ class PostRepository(metaclass=SingletonMetaclass):
         if not update_kw:
             raise ValueError("Empty update set provided")
 
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             await session.execute(
                 update(Post).where(Post.id_ == post_id).values(**update_kw)
             )
-            await session.commit()
 
     async def get_forum_posts(
         self,
@@ -68,7 +64,7 @@ class PostRepository(metaclass=SingletonMetaclass):
             case SortOption.ASCENDING:
                 order_clause = Post.time_posted.asc
 
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             posts: list[Row[tuple[Post, str]]] = list(
                 (
                     await session.execute(
@@ -100,7 +96,7 @@ class PostRepository(metaclass=SingletonMetaclass):
             case SortOption.ASCENDING:
                 order_clause = Post.time_posted.asc
 
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             posts: list[Row[tuple[Post, str]]] = list(
                 (
                     await session.execute(
@@ -116,7 +112,7 @@ class PostRepository(metaclass=SingletonMetaclass):
             return [PostResult.construct_from_orm(*p.tuple()) for p in posts]
 
     async def check_saved(self, post_id: int, user_id) -> bool:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             saved: PostSave | None = (
                 await session.execute(
                     select(PostSave).where(
@@ -127,7 +123,7 @@ class PostRepository(metaclass=SingletonMetaclass):
             return bool(saved)
 
     async def get_vote(self, post_id: int, user_id: int) -> bool | None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             vote: PostVote | None = (
                 await session.execute(
                     select(PostVote).where(
@@ -144,7 +140,7 @@ class PostRepository(metaclass=SingletonMetaclass):
     async def check_reported(
         self, post_id: int, user_id, report_tag: ReportTags
     ) -> bool:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             report: PostReport | None = (
                 await session.execute(
                     select(PostReport).where(

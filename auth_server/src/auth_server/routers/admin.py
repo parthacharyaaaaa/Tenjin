@@ -16,6 +16,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from auth_server.admin.permissions import Permission
 from auth_server.admin.roles import AdminRole
 from auth_server.config.app_config import AppConfig
+from auth_server.datastructures.exceptions.admin import (
+    AdminPendingDeletionError,
+)
 from auth_server.dependencies.local import (
     get_admin_repository,
     get_admin_session_manager,
@@ -38,6 +41,7 @@ from auth_server.repositories.admin import (
 from auth_server.repositories.suspicious_activity import SuspiciousActivityRepository
 from auth_server.subsystems.session_manager import AdminSessionManager
 from auth_server.utils.auth_auxillary import (
+    raise_on_admin_forbidden_status,
     report_suspicious_activity,
 )
 from auth_server.utils.hypermedia import (
@@ -67,44 +71,39 @@ async def admin_login(
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
 ) -> JSONResponse:
-    try:
-        admin_result: (
-            tuple[AdminPublicResult, bytes] | None
-        ) = await admin_repository.get_admin_by_username(
-            auth_model.identity, include_deleted=True, include_password_hash=True
-        )
+    admin_result: (
+        tuple[AdminPublicResult, bytes] | None
+    ) = await admin_repository.get_admin_by_username(
+        auth_model.identity, include_deleted=True, include_password_hash=True
+    )
 
-        if not admin_result:
-            raise HTTPException(
-                404, f"No admin with identity {auth_model.identity} found"
-            )
-        admin, pw_hash = admin_result
-        del admin_result
-        if admin.time_deleted is not None:
-            raise HTTPException(410, f"Admin {admin.username} has been deleted")
+    if not admin_result:
+        raise HTTPException(404, f"No admin with identity {auth_model.identity} found")
+    if admin_result[0].time_deleted is not None:
+        raise HTTPException(410, f"Admin {admin_result[0].username} has been deleted")
 
-        if admin.locked:
-            await report_suspicious_activity(
-                config,
-                admin.id,
-                "Attempt to log into a locked account",
-                suspicious_activity_repository,
-                admin_repository,
-                repository_coordinator,
-                admin_session_manager,
-                force_logout=False,
-            )
-            raise HTTPException(
-                403,
-                "This account is currently locked on grounds of suspicious activities",
-            )
-    except SQLAlchemyError:
-        raise HTTPException(500, "Failed to fetch admin information")
-
-    if not bcrypt_check_password(auth_model.password, pw_hash):
+    if admin_result[0].locked:
         await report_suspicious_activity(
             config,
-            admin.id,
+            admin_result[0].id,
+            "Attempt to log into a locked account",
+            suspicious_activity_repository,
+            admin_repository,
+            repository_coordinator,
+            admin_session_manager,
+            force_logout=False,
+        )
+        raise HTTPException(
+            403,
+            "This account is currently locked on grounds of suspicious activities",
+        )
+
+    await raise_on_admin_forbidden_status(admin_session_manager, admin_result[0].id)
+
+    if not bcrypt_check_password(auth_model.password, admin_result[1]):
+        await report_suspicious_activity(
+            config,
+            admin_result[0].id,
             "Incorrect password",
             suspicious_activity_repository,
             admin_repository,
@@ -114,22 +113,18 @@ async def admin_login(
         )
         raise HTTPException(401, "Incorrect passwword")
 
-    try:
-        await admin_repository.update_last_login(admin.id)
-    except SQLAlchemyError as e:
-        raise HTTPException(500, "An error occured when logging you in") from e
-
     # Exists in DB, check synced_store_client to see if session is already active
     try:
         # Single sign-in policy, invalidate existing session and add entry in logs
         if (
             existing_session
-            := await admin_session_manager.get_admin_session_via_admin_id(admin.id)
+            := await admin_session_manager.get_admin_session_via_admin_id(
+                admin_result[0].id
+            )
         ):
-            # await admin_session_manager.terminate_session(existing_session.session_id, admin.id)
             await report_suspicious_activity(
                 config,
-                admin.id,
+                admin_result[0].id,
                 "Session already active",
                 suspicious_activity_repository,
                 admin_repository,
@@ -144,7 +139,9 @@ async def admin_login(
             (
                 session_token,
                 revival_digest,
-            ) = await admin_session_manager.initialize_session(admin.id, admin.role)
+            ) = await admin_session_manager.initialize_session(
+                admin_result[0].id, admin_result[0].role
+            )
     except RedisError as e:
         raise HTTPException(500, "Failed to perform login") from e
 
@@ -156,18 +153,18 @@ async def admin_login(
 
 @ADMIN.delete("/{admin_id}")
 async def admin_delete(
-    admin_session: Annotated[
+    _admin_session: Annotated[
         AdminSession, Depends(require_permissions(Permission.DELETE_ADMIN))
     ],
     admin_repository: Annotated[AdminRepository, Depends(get_admin_repository)],
+    admin_session_manager: Annotated[
+        AdminSessionManager, Depends(get_admin_session_manager)
+    ],
     admin_id: int,
 ) -> JSONResponse:
-    try:
-        admin: AdminPublicResult | None = await admin_repository.get_admin(
-            admin_id, include_deleted=True
-        )
-    except SQLAlchemyError:
-        generic_database_fetch_exception()
+    admin: AdminPublicResult | None = await admin_repository.get_admin(
+        admin_id, include_deleted=True
+    )
     if not admin:
         raise HTTPException(404, f"No admin with ID {admin_id} found")
     if admin.time_deleted:
@@ -175,9 +172,19 @@ async def admin_delete(
             410, f"Admin {admin.username} (ID: {admin.id}) already deleted"
         )
 
-    deletion_time: datetime = datetime.now(UTC)
+    await raise_on_admin_forbidden_status(admin_session_manager, admin_id)
+
+    deletion_timestamp: Final[int] = int(datetime.now(UTC).timestamp())
     try:
-        await admin_repository.delete_admin(admin_id, deletion_time)
+        await admin_session_manager.terminate_admin_session(
+            admin_id,
+            termination_timestamp=deletion_timestamp,
+            deletion_timestamp=deletion_timestamp,
+        )
+    except AdminPendingDeletionError as e:
+        raise HTTPException(
+            409, f"Admin (ID: {admin_id}) already queued for deleted"
+        ) from e
     except Exception as e:
         raise HTTPException(500, "Failed to delete admin account") from e
 
@@ -186,7 +193,9 @@ async def admin_delete(
             "message": "Admin deleted",
             "admin_id": admin.id,
             "admin_username": admin.username,
-            "time_deleted": deletion_time.isoformat(),
+            "time_deleted": datetime.fromtimestamp(
+                deletion_timestamp, tz=UTC
+            ).isoformat(),
         }
     )
 
@@ -244,6 +253,27 @@ async def admin_refresh(
             hypermedia=login_hypermedia(link_builder, admin=True),
         )
 
+    #   # Early exit
+    await raise_on_admin_forbidden_status(admin_session_manager, admin_session.admin_id)
+
+    admin: AdminPublicResult | None = await admin_repository.get_admin(
+        admin_session.admin_id
+    )
+    if not admin:
+        raise
+
+    # Should never happen thanks to cache write-back policy
+    # but just in case it does, we terminate the existing session
+    if admin.locked or admin.time_deleted is not None:
+        await admin_session_manager.terminate_session_via_object(admin_session)
+        if admin.locked:
+            status_code: int = 403
+            err_msg: str = f"Admin (ID: {admin_session.admin_id}) is locked"
+        else:
+            status_code: int = 409
+            err_msg: str = f"Admin (ID: {admin_session.admin_id}) has been deleted"
+        raise HTTPException(status_code, err_msg)
+
     session_token, revival_digest = await admin_session_manager.refresh_session(
         admin_session
     )
@@ -267,7 +297,7 @@ async def admin_logout(
 
 @ADMIN.post("/locks/lock")
 async def admin_lock(
-    admin_session: Annotated[
+    _admin_session: Annotated[
         AdminSession, Depends(require_permissions(Permission.LOCK_ADMIN))
     ],
     identification_model: AdminIdentificationModel,
@@ -280,12 +310,10 @@ async def admin_lock(
     ],
 ) -> JSONResponse:
     """Lock a staff admin's account"""
-    try:
-        admin: AdminPublicResult | None = await admin_repository.get_admin_by_username(
-            identification_model.username
-        )
-    except SQLAlchemyError:
-        generic_database_fetch_exception()
+    lock_timestamp: Final[int] = int(datetime.now(UTC).timestamp())
+    admin: AdminPublicResult | None = await admin_repository.get_admin_by_username(
+        identification_model.username
+    )
 
     if not admin:
         raise HTTPException(
@@ -298,12 +326,18 @@ async def admin_lock(
             hypermedia=admin_lock_hypermedia(link_builder, locked=True),
         )
 
+    await raise_on_admin_forbidden_status(admin_session_manager, admin.id)
+
     try:
-        await admin_repository.set_admin_locked(admin.id, True)
-    except SQLAlchemyError:
+        await admin_session_manager.terminate_admin_session(
+            admin.id,
+            termination_timestamp=lock_timestamp,
+            lock_timestamp=lock_timestamp,
+        )
+    except Exception as e:
         raise HTTPException(
             500, f"Failed to lock admin {admin.username} (ID: {admin.id})"
-        )
+        ) from e
 
     try:
         if (
@@ -320,7 +354,7 @@ async def admin_lock(
 
 @ADMIN.delete("/locks/unlock")
 async def admin_unlock(
-    admin_session: Annotated[
+    _admin_session: Annotated[
         AdminSession, Depends(require_permissions(Permission.UNLOCK_ADMIN))
     ],
     identification_model: AdminIdentificationModel,
@@ -328,14 +362,14 @@ async def admin_unlock(
     link_builder: Annotated[
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
+    admin_session_manager: Annotated[
+        AdminSessionManager, Depends(get_admin_session_manager)
+    ],
 ) -> JSONResponse:
     """Unlock a staff admin's account"""
-    try:
-        admin: AdminPublicResult | None = await admin_repository.get_admin_by_username(
-            identification_model.username
-        )
-    except SQLAlchemyError:
-        generic_database_fetch_exception()
+    admin: AdminPublicResult | None = await admin_repository.get_admin_by_username(
+        identification_model.username
+    )
 
     if not admin:
         raise HTTPException(
@@ -348,12 +382,14 @@ async def admin_unlock(
             hypermedia=admin_lock_hypermedia(link_builder, locked=False),
         )
 
-    try:
-        await admin_repository.set_admin_locked(admin.id, False)
-    except SQLAlchemyError:
-        raise HTTPException(
-            500, f"Failed to unlock admin {admin.username} (ID: {admin.id})"
+    admin_status: tuple[
+        bool, bool
+    ] = await admin_session_manager.get_admin_forbidden_status(admin.id)
+    if not admin_status[0]:
+        raise AdminPendingDeletionError(
+            f"Admin {admin.username} is queued for deletion"
         )
+    await admin_session_manager.mark_admin_unlocked(admin.id)
 
     return JSONResponse({"message": "Admin unlocked succesfully"})
 

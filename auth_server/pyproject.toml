@@ -12,14 +12,13 @@ dependencies = [
     "pydantic-settings>=2.14.2,<3",
     "pyjwt>=2.15.0,<3",
     "python-dotenv>=1.2.2,<2",
-    "redis>=7.0.0, <8",
+    "redis==8.1",
     "auxillary",
     "fastapi[standard]>=0.136.3",
     "psycopg>=3.3.4",
     "sqlalchemy>=2.0.51",
     "httpx>=0.28.1",
     "types-aiofiles>=25.1.0.20260518",
-    "orjson>=3.11.9",
 ]
 
 [tool.setuptools.packages.find]
@@ -45,7 +44,8 @@ DEP002 = ["psycopg", "mako", "types-aiofiles"]
 
 [tool.pyrefly]
 project-excludes=[
-    "**/alembic/versions"
+    "**/alembic/versions",
+    "./src/auth_server/datastructures/redis/scripts.py"
 ]
 
 [dependency-groups]

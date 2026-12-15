@@ -3,7 +3,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import Annotated, Any, Self
 
-from auxillary.mixins.annotations import timedelta_s
+from auxillary.mixins.annotations import timedelta_ms, timedelta_s
 from auxillary.mixins.db_config import (
     BasicPostgresDatabaseConfigMixin,
     BasicSQLAlchemyConfigMixin,
@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.serialization import (
 )
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     Field,
     computed_field,
     model_validator,
@@ -124,6 +125,18 @@ class KeyConfigModel(BaseModel):
     ]
 
 
+class WritebackConfig(BaseModel):
+    MAX_INTERVAL: timedelta_ms
+    MIN_INTERVAL: timedelta_ms
+    LOCK_DURATION: timedelta_ms
+    LOCK_VALUE: Annotated[str, Field(default="1"), BeforeValidator(lambda x: x.strip())]
+    LOCK_NAME: Annotated[
+        str,
+        Field(default="__LOCK_VALUE__"),
+        BeforeValidator(lambda x: x.strip()),
+    ]
+
+
 class AdminConfigModel(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -132,6 +145,16 @@ class AdminConfigModel(BaseModel):
     MAX_SESSION_ITERATIONS: Annotated[int, Field(ge=1)]
     ADMIN_SESSION_DURATION: timedelta_s
     REVIVAL_DIGEST_LENGTH: Annotated[int, Field(ge=1)]
+
+    LATEST_AUTH_ACTIVITY_WRITEBACK_CONFIG: Annotated[
+        WritebackConfig, Field(alias="latest_auth_activity_writeback")
+    ]
+    ADMIN_DELETION_WRITEBACK_CONFIG: Annotated[
+        WritebackConfig, Field(alias="admin_deletion_writeback")
+    ]
+    ADMIN_LOCK_STATUS_UPDATION_WRITEBACK_CONFIG: Annotated[
+        WritebackConfig, Field(alias="admin_lock_status_updation_writeback")
+    ]
 
 
 class SAConfigModel(BasicSQLAlchemyConfigMixin, BaseModel): ...

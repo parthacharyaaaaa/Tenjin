@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Literal, overload
 
-from auxillary.singleton import SingletonMetaclass
+from auxillary.data_structures.repository import AbstractWorkRepository
 from sqlalchemy import (
     ColumnElement,
     Row,
@@ -13,7 +13,6 @@ from sqlalchemy import (
     select,
     update,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from resource_server.datastructures.requests import SortOption
 from resource_server.models.data_transport.forum import (
@@ -31,12 +30,10 @@ from resource_server.models.database import (
 from resource_server.repositories.user import UserResult
 
 
-@dataclass(slots=True, weakref_slot=True)
-class ForumRepository(metaclass=SingletonMetaclass):
-    session_maker: async_sessionmaker[AsyncSession]
-
+@dataclass(slots=True)
+class ForumRepository(AbstractWorkRepository):
     async def get_forum(self, forum_id: int) -> ForumResult | None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             forum: Forum | None = (
                 await session.execute(select(Forum).where(Forum.id_ == forum_id))
             ).scalar_one_or_none()
@@ -47,7 +44,7 @@ class ForumRepository(metaclass=SingletonMetaclass):
             return ForumResult.construct_from_orm(forum)
 
     async def get_forum_by_name(self, name: str) -> ForumResult | None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             forum: Forum | None = (
                 await session.execute(select(Forum).where(Forum.name_ == name))
             ).scalar_one_or_none()
@@ -69,7 +66,7 @@ class ForumRepository(metaclass=SingletonMetaclass):
         if parent_anime_id:
             where_clauses.append(Forum.anime == parent_anime_id)
 
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             forums: list[Forum] = list(
                 (await session.execute(select(Forum).where(and_(*where_clauses))))
                 .scalars()
@@ -86,7 +83,7 @@ class ForumRepository(metaclass=SingletonMetaclass):
         creator_id: int,
         creation_time: datetime | None = None,
     ) -> ForumResult:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             forum: Forum = (
                 await session.execute(
                     insert(Forum)
@@ -106,11 +103,11 @@ class ForumRepository(metaclass=SingletonMetaclass):
                     forum_id=forum.id_, user_id=creator_id, role=AdminRoles.OWNER
                 )
             )
-            await session.commit()
+
             return ForumResult.construct_from_orm(forum)
 
     async def get_forum_owner(self, forum_id: int) -> UserResult:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             user: User = (
                 await session.execute(
                     select(User)
@@ -128,7 +125,7 @@ class ForumRepository(metaclass=SingletonMetaclass):
     async def get_forum_admin(
         self, forum_id: int, user_id: int
     ) -> ForumAdminResult | None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             admin: ForumAdmin | None = (
                 await session.execute(
                     select(ForumAdmin).where(
@@ -187,7 +184,7 @@ class ForumRepository(metaclass=SingletonMetaclass):
         if description:
             update_clauses["description"] = description
 
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             forum: Forum = (
                 await session.execute(
                     update(Forum)
@@ -196,8 +193,6 @@ class ForumRepository(metaclass=SingletonMetaclass):
                     .returning(Forum)
                 )
             ).scalar_one()
-
-            await session.commit()
 
             if return_forum:
                 return ForumResult.construct_from_orm(forum)
@@ -208,27 +203,25 @@ class ForumRepository(metaclass=SingletonMetaclass):
         user_id: int,
         role: Literal[AdminRoles.SUPER, AdminRoles.ADMIN],
     ) -> None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             await session.execute(
                 insert(ForumAdmin).values(
                     forum_id=forum_id, user_id=user_id, role=role.value
                 )
             )
-            await session.commit()
 
     async def remove_forum_admin(self, forum_id: int, admin_id: int) -> None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             await session.execute(
                 delete(ForumAdmin).where(
                     (ForumAdmin.forum_id == forum_id) & (ForumAdmin.user_id == admin_id)
                 )
             )
-            await session.commit()
 
     async def get_forum_admin_users(
         self, forum_id: int, cursor: int = 0, limit: int | None = None
     ) -> list[ForumAdminUserResult]:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             forum_admin_users: list[Row[tuple[User, str]]] = list(
                 (
                     await session.execute(
@@ -247,7 +240,7 @@ class ForumRepository(metaclass=SingletonMetaclass):
     async def update_admin_role(
         self, forum_id: int, admin_id: int, role: AdminRoles
     ) -> None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             await session.execute(
                 update(ForumAdmin)
                 .where(
@@ -255,10 +248,9 @@ class ForumRepository(metaclass=SingletonMetaclass):
                 )
                 .values(role=role)
             )
-            await session.commit()
 
     async def check_subscription(self, forum_id: int, user_id: int) -> bool:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             subscription: ForumSubscription | None = (
                 await session.execute(
                     select(ForumSubscription).where(
@@ -283,7 +275,7 @@ class ForumRepository(metaclass=SingletonMetaclass):
         if sort_option == SortOption.ASCENDING:
             order_clause = ForumSubscription.time_subscribed.asc
 
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             forums: list[Forum] = list(
                 (
                     await session.execute(

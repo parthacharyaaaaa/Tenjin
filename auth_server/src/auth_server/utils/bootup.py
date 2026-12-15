@@ -3,7 +3,7 @@ import logging
 import os
 import traceback
 from contextlib import asynccontextmanager
-from typing import AsyncGenerator, Final, Mapping
+from typing import Any, AsyncGenerator, Final, Mapping
 
 from auxillary.data_structures.locks.lock import (
     BasicLockContext,
@@ -21,12 +21,13 @@ from auth_server.config.app_config import AppConfig
 from auth_server.config.sub_config import KeyConfigModel
 from auth_server.datastructures.exceptions.keys import EmptyKeysError
 from auth_server.dependencies.local import (
+    get_admin_session_manager,
     get_app_config,
     get_database_session_maker,
     get_distributed_lock_factory,
     get_key_lifecycle_manager,
+    get_redis_script_registry,
     get_synced_store_client,
-    get_synced_store_key_state_manager,
     get_token_manager,
 )
 from auth_server.keys.keygen import generate_ecdsa_pair
@@ -38,12 +39,17 @@ from auth_server.repositories.keydata import (
     KeydataRepository,
 )
 from auth_server.routers import RouterName, URLPrefix
+from auth_server.scripts.writeback import (
+    coordinated_admin_auth_time_writeback,
+    coordinated_admin_deletion_writeback,
+    coordinated_admin_lock_statuses_writeback,
+)
 from auth_server.strings import SyncedStoreCommandStrings
 from auth_server.subsystems.key_manager import (
     KeyLifecycleManager,
-    SyncedStoreKeyStateManager,
 )
 from auth_server.subsystems.token_manager import TokenManager
+from auth_server.utils.auxxillary import cancel_and_await_task
 
 
 def register_exception_handler(
@@ -81,7 +87,6 @@ async def _initialize_active_key(
 async def master_bootup(
     config: AppConfig,
     synced_store_client: Redis,
-    synced_store_manager: SyncedStoreKeyStateManager,
     keydata_repository: KeydataRepository,
     token_manager: TokenManager,
     process_id: int,
@@ -90,6 +95,9 @@ async def master_bootup(
 ) -> None:
     logger = logger or logging.getLogger(f"{process_id}::{master_bootup.__name__}")
     logger.info("Serving as master")
+
+    # Register Lua scripts with Redis server once (idempotent, retries tolerated)
+    await asyncio.to_thread(get_redis_script_registry)
 
     active_keydata: ActiveKeyPrivateDataResult | None = None
     rotated_verifying_keys: list[RotatedKeyDataResult] = []
@@ -114,7 +122,6 @@ async def master_bootup(
                 rotated_verifying_keys[config.JWKS.JWKS_CAP - 2].epoch
             )
             rotated_verifying_keys = rotated_verifying_keys[: config.JWKS.JWKS_CAP - 1]
-        await synced_store_manager.set_jwks(await keydata_repository.get_jwks())
         token_manager.set_key_state(
             active_keydata, {i.kid: i for i in rotated_verifying_keys}
         )
@@ -157,6 +164,39 @@ async def slave_bootup(
 
 
 @asynccontextmanager
+async def background_tasks_lifecycle() -> AsyncGenerator[None]:
+    tasks: Final[list[asyncio.Task[Any]]] = [
+        asyncio.create_task(
+            coordinated_admin_auth_time_writeback(
+                get_database_session_maker(),
+                get_admin_session_manager(),
+                get_distributed_lock_factory(),
+                get_app_config().ADMIN,
+            )
+        ),
+        asyncio.create_task(
+            coordinated_admin_deletion_writeback(
+                get_database_session_maker(),
+                get_admin_session_manager(),
+                get_distributed_lock_factory(),
+                get_app_config().ADMIN,
+            )
+        ),
+        asyncio.create_task(
+            coordinated_admin_lock_statuses_writeback(
+                get_database_session_maker(),
+                get_admin_session_manager(),
+                get_distributed_lock_factory(),
+                get_app_config().ADMIN,
+            )
+        ),
+    ]
+    yield
+    for task in tasks:
+        await cancel_and_await_task(task)
+
+
+@asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     pid: Final[int] = os.getpid()
 
@@ -168,9 +208,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         get_database_session_maker()
     )
     token_manager: Final[TokenManager] = get_token_manager()
-    synced_state_manager: Final[SyncedStoreKeyStateManager] = (
-        get_synced_store_key_state_manager()
-    )
     lifecycle_manager: Final[KeyLifecycleManager] = get_key_lifecycle_manager()
 
     master_lock_context: Final[BasicLockContext] = await lock_factory.lock(
@@ -184,7 +221,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             await master_bootup(
                 config,
                 synced_store_client,
-                synced_state_manager,
                 keydata_repository,
                 token_manager,
                 pid,
@@ -195,5 +231,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         )
 
     lifecycle_manager.start_token_manager_polling()
-    yield
+    async with background_tasks_lifecycle():
+        yield
     await lifecycle_manager.stop_token_manager_polling()

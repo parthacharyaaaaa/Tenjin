@@ -1,22 +1,19 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from auxillary.singleton import SingletonMetaclass
+from auxillary.data_structures.repository import AbstractWorkRepository
 from sqlalchemy import ColumnElement, Row, and_, delete, insert, select, update
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from resource_server.models.data_transport.user import PrivateUserResult, UserResult
 from resource_server.models.database import PasswordRecoveryToken, User
 
 
-@dataclass(slots=True, weakref_slot=True)
-class UserRepository(metaclass=SingletonMetaclass):
-    session_maker: async_sessionmaker[AsyncSession]
-
+@dataclass(slots=True)
+class UserRepository(AbstractWorkRepository):
     async def add_user(
         self, username: str, email: str, password: bytes | bytearray
     ) -> UserResult:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             user: User = (
                 await session.execute(
                     insert(User).values(
@@ -24,12 +21,11 @@ class UserRepository(metaclass=SingletonMetaclass):
                     )
                 )
             ).scalar_one()
-            await session.commit()
 
             return UserResult.construct_from_orm(user)
 
     async def get_user(self, user_id: int) -> UserResult | None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             user: User | None = (
                 await session.execute(
                     select(User).where(
@@ -44,7 +40,7 @@ class UserRepository(metaclass=SingletonMetaclass):
             return UserResult.construct_from_orm(user)
 
     async def get_user_by_identity(self, username: str, email: str) -> list[UserResult]:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             users: list[User] = list(
                 (
                     await session.execute(
@@ -63,7 +59,7 @@ class UserRepository(metaclass=SingletonMetaclass):
         self,
         username: str,
     ) -> UserResult | None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             user: User | None = (
                 await session.execute(
                     select(User).where(
@@ -81,7 +77,7 @@ class UserRepository(metaclass=SingletonMetaclass):
         self,
         email: str,
     ) -> UserResult | None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             user: User | None = (
                 await session.execute(
                     select(User).where(
@@ -98,7 +94,7 @@ class UserRepository(metaclass=SingletonMetaclass):
     async def set_password_recovery_token(
         self, user_id: int, url_hash: str, expiry: datetime
     ) -> None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             await session.execute(
                 delete(PasswordRecoveryToken).where(
                     PasswordRecoveryToken.user_id == user_id
@@ -109,12 +105,11 @@ class UserRepository(metaclass=SingletonMetaclass):
                     user_id=user_id, expiry=expiry, url_hash=url_hash
                 )
             )
-            await session.commit()
 
     async def get_user_password_recovery_token(
         self, user_id: int
     ) -> tuple[UserResult | None, tuple[str, datetime] | tuple[None, None]]:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             res: Row[tuple[User, str, datetime]] | None = (
                 await session.execute(
                     select(
@@ -140,7 +135,7 @@ class UserRepository(metaclass=SingletonMetaclass):
     async def update_password(
         self, user_id: int, password_hash: bytes | bytearray
     ) -> None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             await session.execute(
                 update(User)
                 .where(User.id_ == user_id)
@@ -151,10 +146,8 @@ class UserRepository(metaclass=SingletonMetaclass):
                 delete(PasswordRecoveryToken).where(User.id_ == user_id)
             )
 
-            await session.commit()
-
     async def get_user_password(self, user_id: int) -> bytes:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             return (
                 await session.execute(select(User.pw_hash).where(User.id_ == user_id))
             ).scalar_one()
@@ -163,14 +156,12 @@ class UserRepository(metaclass=SingletonMetaclass):
         self, user_id: int, *, deletion_time: datetime | None = None
     ) -> None:
         deletion_time = deletion_time or datetime.now(UTC)
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             await session.execute(
                 update(User)
                 .where(User.id_ == user_id)
                 .values(deleted=True, time_deleted=deletion_time)
             )
-
-            await session.commit()
 
     async def get_full_user_profile(
         self, username: str, *, skip_deleted: bool = False
@@ -179,7 +170,7 @@ class UserRepository(metaclass=SingletonMetaclass):
         if skip_deleted:
             where_clauses.append(User.deleted.is_(False))
 
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             user: User | None = (
                 await session.execute(select(User).where(and_(*where_clauses)))
             ).scalar_one_or_none()
@@ -190,13 +181,12 @@ class UserRepository(metaclass=SingletonMetaclass):
             return PrivateUserResult.construct_from_orm(user)
 
     async def recover_user(self, user_id: int) -> None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             await session.execute(
                 update(User)
                 .where(User.id_ == user_id)
                 .values(deleted=False, time_deleted=None)
             )
-            await session.commit()
 
     async def update_login(
         self, user_id: int, login_time: datetime | None = None
@@ -206,8 +196,7 @@ class UserRepository(metaclass=SingletonMetaclass):
         elif not login_time:
             login_time = datetime.now(UTC)
 
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             await session.execute(
                 update(User).where(User.id_ == user_id).values(last_login=login_time)
             )
-            await session.commit()

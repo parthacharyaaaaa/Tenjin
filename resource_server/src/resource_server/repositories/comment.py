@@ -1,8 +1,7 @@
 from dataclasses import dataclass
 
-from auxillary.singleton import SingletonMetaclass
+from auxillary.data_structures.repository import AbstractWorkRepository
 from sqlalchemy import Row, select
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from resource_server.models.data_transport.comment import CommentResult
 from resource_server.models.database import Comment, CommentReport, CommentVote, User
@@ -11,12 +10,10 @@ from resource_server.models.database_enums import ReportTags
 type t_comment_result = Row[tuple[Comment, int, str]]
 
 
-@dataclass(slots=True, weakref_slot=True)
-class CommentRepository(metaclass=SingletonMetaclass):
-    session_maker: async_sessionmaker[AsyncSession]
-
+@dataclass(slots=True)
+class CommentRepository(AbstractWorkRepository):
     async def get_comment(self, comment_id: int) -> CommentResult | None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             result: t_comment_result | None = (
                 await session.execute(
                     select(Comment, User.id_, User.username)
@@ -34,7 +31,7 @@ class CommentRepository(metaclass=SingletonMetaclass):
     async def get_post_comments(
         self, post_id: int, limit: int, cursor: int = 0
     ) -> list[CommentResult]:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             results: list[t_comment_result] = list(
                 (
                     await session.execute(
@@ -51,7 +48,7 @@ class CommentRepository(metaclass=SingletonMetaclass):
             return [CommentResult.construct_from_orm(*r.tuple()) for r in results]
 
     async def get_vote(self, comment_id: int, user_id: int) -> bool | None:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             vote: CommentVote | None = (
                 await session.execute(
                     select(CommentVote).where(
@@ -69,7 +66,7 @@ class CommentRepository(metaclass=SingletonMetaclass):
     async def check_reported(
         self, comment_id: int, user_id, report_tag: ReportTags
     ) -> bool:
-        async with self.session_maker() as session:
+        async with self._work_scoped_session() as session:
             report: CommentReport | None = (
                 await session.execute(
                     select(CommentReport).where(

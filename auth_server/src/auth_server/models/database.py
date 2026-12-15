@@ -1,10 +1,28 @@
 import datetime
 
-from sqlalchemy import BOOLEAN, INTEGER, TIMESTAMP, VARCHAR, ForeignKey, text
+from auxillary.mixins.transactional_boxes.auxillary import (
+    LeasedRetriedProcessingMixin,
+    t_table_args,
+)
+from auxillary.mixins.transactional_boxes.transactional_boxes import (
+    TransactionalBoxDeadLetterMixin,
+    TransactionalBoxMixin,
+)
+from sqlalchemy import (
+    BOOLEAN,
+    INTEGER,
+    TIMESTAMP,
+    VARCHAR,
+    ForeignKey,
+    PrimaryKeyConstraint,
+    text,
+)
 from sqlalchemy.dialects.postgresql import BYTEA
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, declared_attr, mapped_column
 from sqlalchemy.schema import CheckConstraint
 from sqlalchemy.sql.functions import func
+from sqlalchemy.sql.schema import ForeignKeyConstraint, Index
+from sqlalchemy.types import BIGINT
 
 from auth_server.admin.roles import AdminRole
 from auth_server.config.constants import (
@@ -16,7 +34,14 @@ from auth_server.config.constants import (
     MAX_IDENTITY_LENGTH,
     MIN_IDENTITY_LENGTH,
 )
-from auth_server.models.database_enums import ADMIN_ROLES
+from auth_server.models.database_enums import (
+    ADMIN_ROLES,
+    INBOX_ERROR_TYPES,
+    INBOX_EVENT_SUBTYPES,
+    INBOX_EVENT_TYPES,
+    InboxErrorTypes,
+)
+from auth_server.models.events.enums import EventSubtype, EventType
 
 
 class Base(DeclarativeBase):
@@ -37,7 +62,7 @@ class Admin(Base):
     time_deleted: Mapped[datetime.datetime | None] = mapped_column(
         TIMESTAMP(timezone=True), server_default=text("null"), nullable=True
     )
-    last_login: Mapped[datetime.datetime] = mapped_column(
+    last_auth_activity_at: Mapped[datetime.datetime] = mapped_column(
         TIMESTAMP(timezone=True),
         nullable=False,
         server_default=text("CURRENT_TIMESTAMP"),
@@ -109,6 +134,12 @@ class KeyData(Base):
     )
 
     __table_args__ = (
+        Index(
+            "uq_non_null_private_pem",
+            private_pem,
+            unique=True,
+            postgresql_where=private_pem.isnot(None),
+        ),
         CheckConstraint(
             (
                 (private_pem.is_(None) & (rotated_out_at.is_not(None)))
@@ -126,3 +157,103 @@ class KeyData(Base):
             name="ck_expiry_after_rotation",
         ),
     )
+
+
+class InboxTable(TransactionalBoxMixin, Base):
+    __tablename__ = "event_inbox"
+
+    # Override with narrowed EventType StrEnum
+    event_type: Mapped[EventType] = mapped_column(INBOX_EVENT_TYPES, nullable=False)
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(cls) -> t_table_args:  # pyrefly: ignore[bad-override]
+        return cls.table_constraints()
+
+
+class EventDelivery(LeasedRetriedProcessingMixin, Base):
+    __tablename__ = "event_deliveries"
+    message_id: Mapped[int] = mapped_column(
+        BIGINT,
+        ForeignKey(f"{InboxTable.__tablename__}.{InboxTable.message_id.name}"),
+        autoincrement=False,
+    )
+    subscriber_type: Mapped[EventSubtype] = mapped_column(
+        INBOX_EVENT_SUBTYPES, nullable=False
+    )
+    supersession_message_id: Mapped[int | None] = mapped_column(BIGINT, nullable=True)
+
+    @classmethod
+    def implementation_constraints(cls) -> t_table_args:
+        return (
+            PrimaryKeyConstraint(cls.subscriber_type, cls.message_id),
+            ForeignKeyConstraint(
+                ["subscriber_type", "supersession_message_id"],
+                [
+                    f"{cls.__tablename__}.subscriber_type",
+                    f"{cls.__tablename__}.message_id",
+                ],
+            ),
+            Index(
+                "ix_superceeded_supercession_message_id",
+                cls.supersession_message_id,
+                cls.message_id,
+                postgresql_where=(cls.supersession_message_id.isnot(None)),
+            ),
+            Index(
+                "ix_pending_inbox_id",
+                cls.subscriber_type,
+                cls.message_id.desc(),
+                postgresql_where=(
+                    cls.processed_at.is_(None) & cls.supersession_message_id.is_(None)
+                ),
+            ),
+            Index(
+                "ix_processed",
+                cls.message_id,
+                postgresql_where=(cls.processed_at.isnot(None)),
+            ),
+        )
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(cls) -> t_table_args:  # pyrefly: ignore[bad-override]
+        return cls.implementation_constraints() + cls.constraints()
+
+
+class InboxDeadLetter(TransactionalBoxDeadLetterMixin, Base):
+    __tablename__ = "inbox_dead_letter"
+
+    # Override with narrowed InboxErrorTypes StrEnum
+    error_type: Mapped[InboxErrorTypes] = mapped_column(
+        INBOX_ERROR_TYPES,
+        nullable=False,
+        server_default=InboxErrorTypes.GENERAL_PROCESSING_ERROR,
+    )
+    # Override with narrowed EventSubtype StrEnum
+    event_type: Mapped[EventSubtype] = mapped_column(
+        INBOX_EVENT_SUBTYPES, nullable=False
+    )
+
+    @declared_attr.directive
+    @classmethod
+    def __table_args__(cls) -> t_table_args:  # pyrefly: ignore[bad-override]
+        # Composite index on last_attempt to sort by ascending order
+        implementation_constraints: t_table_args = (
+            Index(
+                "ix_event_type",
+                cls.event_type,
+                cls.last_attempt.desc(),
+                postgresql_where=(cls.event_type.isnot(None)),
+            ),
+            Index("ix_error_type", cls.error_type, cls.last_attempt.desc()),
+            ForeignKeyConstraint(
+                ["event_type", "message_id"],
+                [
+                    f"{EventDelivery.__tablename__}.subscriber_type",
+                    f"{EventDelivery.__tablename__}.message_id",
+                ],
+                name="fk_inbox_dead_letter_delivery",
+            ),
+        )
+        return implementation_constraints + cls.table_constraints()
