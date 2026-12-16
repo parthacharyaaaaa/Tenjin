@@ -356,6 +356,7 @@ async def report_comment(
     link_builder: Annotated[
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
+    report_time: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> JSONResponse:
     comment_cache_key: Final[str] = derive_cache_key(
         CommentResult.resource_name, comment_id
@@ -382,7 +383,6 @@ async def report_comment(
     ):
         raise HTTPException(409, conflict_message)
 
-    report_time: Final[datetime] = datetime.now(UTC)
     async with work_coordinator.external_work_context(comment_repo, inbox_repo):
         counter_updates: tuple[DatabaseCounterUpdate, ...] = (
             prepare_entity_report_update(comment_id, EventName.COMMENT_REPORT)

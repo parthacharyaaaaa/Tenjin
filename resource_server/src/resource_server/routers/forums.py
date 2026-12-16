@@ -249,6 +249,7 @@ async def delete_forum(
     work_coordinator: Annotated[
         MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
     ],
+    deletion_time: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> JSONResponse:
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Forum.__tablename__, forum_id),
@@ -267,7 +268,6 @@ async def delete_forum(
             403, "You do not have the necessary permissions to delete this forum"
         )
 
-    deletion_time: Final[datetime] = datetime.now(UTC)
     async with work_coordinator.external_work_context(forum_repo, inbox_repo):
         downstream_deletions: tuple[DownstreamDeletion, ...] = (
             prepare_downstream_deletion_events(EventName.FORUM_DELETE, forum_id)
@@ -300,6 +300,7 @@ async def add_admin(
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
     forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
     user_repo: Annotated[UserRepository, Depends(get_user_repository)],
+    time_added: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> JSONResponse:
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Forum.__tablename__, forum_id),
@@ -360,7 +361,7 @@ async def add_admin(
         {
             "message": "Admin added",
             "role": admin_model.role,
-            "time_added": datetime.now(UTC).isoformat(),
+            "time_added": time_added.isoformat(),
         },
         201,
     )
@@ -373,6 +374,7 @@ async def remove_admin(
     admin_model: GenericAdminModel,
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
     forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
+    time_removed: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> JSONResponse:
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Forum.__tablename__, forum_id),
@@ -425,7 +427,7 @@ async def remove_admin(
         {
             "message": "Admin removed",
             "role": existing_admin.role,
-            "time_removed": datetime.now(UTC).isoformat(),
+            "time_removed": time_removed.isoformat(),
         }
     )
 
@@ -507,6 +509,7 @@ async def get_forum_admins(
     link_builder: Annotated[
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
+    subscription_time: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> EnrichedJSONResponse:
     pagination_cache_key: str = await cache_manager.derive_pagination_key(
         NAME_SEPERATOR.join((ForumAdmin.__tablename__, str(forum_id)))
@@ -549,6 +552,7 @@ async def subscribe_forum(
     link_builder: Annotated[
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
+    time_subscribed: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> JSONResponse:
     cache_key: Final[str] = derive_cache_key(Forum.__tablename__, forum_id)
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
@@ -589,7 +593,6 @@ async def subscribe_forum(
     if not forum_owner:
         raise HTTPException(500, "Failed to perform subscription")
 
-    subscription_time: Final[datetime] = datetime.now(UTC)
     async with work_coordinator.external_work_context(forum_repo, inbox_repo):
         counter_updates: tuple[DatabaseCounterUpdate, ...] = (
             prepare_forum_subscription_counter_update(
@@ -599,7 +602,7 @@ async def subscribe_forum(
         payload: ForumSubscriptionAssosciation = ForumSubscriptionAssosciation(
             user_id=access_token["sid"],
             forum_id=forum_id,
-            time_subscribed=datetime.now(UTC),
+            time_subscribed=time_subscribed,
         )
         subscription_event: Event = Event(
             name=EventName.FORUM_SUB,
@@ -607,7 +610,7 @@ async def subscribe_forum(
         )
         try:
             await forum_repo.subscribe_to_forum(
-                forum_id, access_token["sid"], subscription_time
+                forum_id, access_token["sid"], time_subscribed
             )
         except UniquenessViolationError as e:
             raise HTTPException(
@@ -631,6 +634,7 @@ async def unsubscribe_forum(
     link_builder: Annotated[
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
+    time_unsubscribed: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> JSONResponse:
     cache_key: Final[str] = derive_cache_key(ForumResult.resource_name, forum_id)
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
@@ -669,7 +673,6 @@ async def unsubscribe_forum(
     if not forum_owner:
         raise HTTPException(500, "Failed to perform unsubscription")
 
-    unsubscription_time: Final[datetime] = datetime.now(UTC)
     async with work_coordinator.external_work_context(forum_repo, inbox_repo):
         counter_updates: tuple[DatabaseCounterUpdate, ...] = (
             prepare_forum_subscription_counter_update(
@@ -679,7 +682,7 @@ async def unsubscribe_forum(
         payload: ForumSubscriptionAssosciation = ForumSubscriptionAssosciation(
             user_id=access_token["sid"],
             forum_id=forum_id,
-            time_subscribed=unsubscription_time,
+            time_subscribed=time_unsubscribed,
         )
         unsubscription_event: Event = Event(name=EventName.FORUM_UNSUB, payload=payload)
 

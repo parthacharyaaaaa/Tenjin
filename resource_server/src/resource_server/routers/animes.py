@@ -106,6 +106,7 @@ async def sub_anime(
     ],
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
     builder: Annotated[HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)],
+    time_subscribed: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> JSONResponse:
     cache_key: Final[str] = derive_cache_key(AnimeResult.resource_name, anime_id)
     anime: AnimeResult | None = await cache_manager.distributed_get_or_load(
@@ -141,7 +142,6 @@ async def sub_anime(
             ),
         )
 
-    time_subscribed: Final[datetime] = datetime.now(UTC)
     async with work_coordinator.external_work_context(anime_repo, inbox_repo):
         counter_updates: tuple[DatabaseCounterUpdate, ...] = (
             prepare_anime_subscription_counter_update(anime_id, EventName.ANIME_SUB)
@@ -179,6 +179,7 @@ async def unsub_anime(
     ],
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
     builder: Annotated[HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)],
+    time_unsubscribed: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> JSONResponse:
     cache_key: Final[str] = derive_cache_key(Anime.__tablename__, anime_id)
     anime: AnimeResult | None = await cache_manager.distributed_get_or_load(
@@ -208,7 +209,7 @@ async def unsub_anime(
         payload = AnimeSubscriptionAssosciation(
             anime_id=anime_id,
             user_id=access_token["sid"],
-            time_subscribed=datetime.now(UTC),
+            time_subscribed=time_unsubscribed,
         )
         subscription_event: Event = Event(
             name=EventName.ANIME_UNSUB,

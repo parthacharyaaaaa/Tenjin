@@ -218,6 +218,7 @@ async def delete_post(
     work_coordinator: Annotated[
         MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
     ],
+    deletion_time: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> JSONResponse:
     post: PostResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(PostResult.resource_name, post_id),
@@ -242,8 +243,6 @@ async def delete_post(
             raise HTTPException(403, "Only author and admins can delete post")
         if not check_permission(forum_admin.role, AdminPermissions.DELETE_POST):
             raise HTTPException(403, "Insufficient permissions to delete post")
-
-    deletion_time: Final[datetime] = datetime.now(UTC)
     async with work_coordinator.external_work_context(post_repo, inbox_repo):
         counter_updates: tuple[DatabaseCounterUpdate, ...] = (
             prepare_entity_existence_update(
@@ -508,6 +507,7 @@ async def report_post(
     work_coordinator: Annotated[
         MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
     ],
+    report_time: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> JSONResponse:
     post_cache_key: Final[str] = derive_cache_key(PostResult.resource_name, post_id)
 
@@ -521,8 +521,6 @@ async def report_post(
         raise HTTPException(
             409, f"Post already reported for reason: {report_model.tag}"
         )
-
-    report_time: Final[datetime] = datetime.now(UTC)
     async with work_coordinator.external_work_context(post_repo, inbox_repo):
         counter_updates: tuple[DatabaseCounterUpdate, ...] = (
             prepare_entity_report_update(post_id, EventName.POST_REPORT)

@@ -1,5 +1,6 @@
 import hashlib
 from datetime import UTC, datetime
+from functools import partial
 from typing import Annotated, Final
 
 from auxillary.data_structures.enriched.hypermedia import HypermediaResponseSequence
@@ -7,13 +8,11 @@ from auxillary.data_structures.enriched.link_builder import HypermediaLinkBuilde
 from auxillary.data_structures.enriched.response import EnrichedJSONResponse
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
-from redis.asyncio import Redis
 from resource_auxillary.datastructures.payloads.standalone import UserTicket
-from resource_auxillary.events import Event, EventSideEffects
+from resource_auxillary.events import Event
 from resource_auxillary.strings import Action, EventName, StreamName
 
 from resource_server.depedencies.local import (
-    get_app_redis_client,
     get_cache_manager,
     get_event_streamer,
     get_genres,
@@ -50,12 +49,10 @@ async def get_anime_genres(
 @MISC.post("/tickets")
 async def issue_ticket(
     request_model: UserTicketModel,
-    redis_client: Annotated[Redis, Depends(get_app_redis_client)],
     event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
+    time_raised: Annotated[datetime, Depends(partial(datetime.now, UTC))],
 ) -> JSONResponse:
-    time_raised: datetime = datetime.now(UTC)
-
     description_identifier: Final[str] = hashlib.sha1(
         request_model.description.encode("utf-8"), usedforsecurity=False
     ).hexdigest()
@@ -72,7 +69,6 @@ async def issue_ticket(
                 time_raised=time_raised,
                 description=request_model.description,
             ),
-            side_effects=EventSideEffects(),
         )
         await event_streamer.emit_user_event(StreamName.USERS, event)
         return JSONResponse(
