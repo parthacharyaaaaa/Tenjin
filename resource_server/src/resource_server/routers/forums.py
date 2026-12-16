@@ -1,48 +1,46 @@
-import time
 from datetime import UTC, datetime
 from functools import partial
 from http import HTTPMethod
 from typing import Annotated, Final
-from uuid import uuid4
 
 from auxillary.data_structures.enriched.exceptions import EnrichedHTTPException
 from auxillary.data_structures.enriched.link_builder import HypermediaLinkBuilder
 from auxillary.data_structures.enriched.response import EnrichedJSONResponse
+from auxillary.data_structures.uow import MultiRepositoryWorkCoordinator
 from auxillary.utils import cache_repr, json_repr, to_base64url
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from resource_auxillary.cache import (
-    create_intent_flag,
     derive_cache_key,
-    derive_hashmap_name,
 )
 from resource_auxillary.datastructures.payloads.assosciation import (
     ForumSubscriptionAssosciation,
 )
 from resource_auxillary.datastructures.payloads.standalone import ForumDeletion
 from resource_auxillary.events import (
-    CounterUpdate,
+    DatabaseCounterUpdate,
+    DownstreamDeletion,
     Event,
-    EventSideEffects,
-    IntentUpdate,
 )
 from resource_auxillary.strings import (
     NAME_SEPERATOR,
-    Action,
     EventName,
-    IntentFlag,
-    StreamName,
 )
 
 from resource_server.config.app_config import AppConfig
+from resource_server.datastructures.exceptions import (
+    ResourceDeletedError,
+    UniquenessViolationError,
+)
 from resource_server.datastructures.requests import SortOption, TimeFrameOption
 from resource_server.depedencies.local import (
     get_anime_repository,
     get_app_config,
     get_cache_manager,
-    get_event_streamer,
     get_forum_repository,
     get_hypermedia_link_builder,
+    get_inbox_repository,
+    get_multirepository_work_coordinator,
     get_post_repository,
     get_user_repository,
 )
@@ -55,6 +53,12 @@ from resource_server.depedencies.request import (
 from resource_server.models.admin_permissions import AdminPermissions, check_permission
 from resource_server.models.database import Anime, Forum, ForumAdmin, Post
 from resource_server.models.database_enums import AdminRoles
+from resource_server.models.events.counters import (
+    prepare_forum_subscription_counter_update,
+)
+from resource_server.models.events.downstream_deletion import (
+    prepare_downstream_deletion_events,
+)
 from resource_server.models.requests import (
     AdminAddModel,
     ForumCreationModel,
@@ -67,10 +71,10 @@ from resource_server.repositories.forum import (
     ForumRepository,
     ForumResult,
 )
+from resource_server.repositories.inbox import InboxRepository
 from resource_server.repositories.posts import PostRepository, PostResult
 from resource_server.repositories.user import UserRepository, UserResult
 from resource_server.subsystems.cache_manager import CacheManager
-from resource_server.subsystems.event_streamer import EventStreamer
 from resource_server.utils.hypermedia import (
     forum_hypermedia,
     paginated_collection_hypermedia,
@@ -241,9 +245,11 @@ async def delete_forum(
     forum_id: int,
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
     forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
+    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
+    work_coordinator: Annotated[
+        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
+    ],
 ) -> JSONResponse:
-    request_time: float = time.time()
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Forum.__tablename__, forum_id),
         partial(forum_repo.get_forum, forum_id),
@@ -261,26 +267,25 @@ async def delete_forum(
             403, "You do not have the necessary permissions to delete this forum"
         )
 
-    async with cache_manager.guard_action(
-        access_token["sid"],
-        forum_id,
-        ForumResult.resource_name,
-        Action.DELETE,
-        conflicting_intent=IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-    ):
-        deletion_paylaod: ForumDeletion = ForumDeletion(forum_id=forum_id)
+    deletion_time: Final[datetime] = datetime.now(UTC)
+    async with work_coordinator.external_work_context(forum_repo, inbox_repo):
+        downstream_deletions: tuple[DownstreamDeletion, ...] = (
+            prepare_downstream_deletion_events(EventName.FORUM_DELETE, forum_id)
+        )
         event: Event = Event(
-            name=EventName.FORUM_DELETE,
-            payload=deletion_paylaod,
-            side_effects=EventSideEffects(),
+            name=EventName.FORUM_DELETE, payload=ForumDeletion(forum_id=forum_id)
         )
 
-        await event_streamer.emit_user_event(StreamName.FORUMS, event)
+        try:
+            await forum_repo.soft_delete_forum(forum_id, deletion_time=deletion_time)
+        except UniquenessViolationError as e:
+            raise HTTPException(410, "Forum already deleted") from e
+        await inbox_repo.insert_event(event, *downstream_deletions)
 
     return JSONResponse(
         {
             "message": f"Deleted forum {forum.name_}",
-            "request_time": request_time,
+            "deletion_time": deletion_time.isoformat(),
             "forum": json_repr(forum),
         },
         202,
@@ -537,7 +542,10 @@ async def subscribe_forum(
     access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
     forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
+    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
+    work_coordinator: Annotated[
+        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
+    ],
     link_builder: Annotated[
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
@@ -553,96 +561,61 @@ async def subscribe_forum(
         raise HTTPException(404, f"No forum with ID {forum_id} exists")
 
     conflict_message: str = f"Already subscribed to forum: {forum.name_}"
-    async with cache_manager.guard_action(
-        access_token["sid"],
-        forum_id,
-        ForumResult.resource_name,
-        Action.SUB,
-        conflicting_intent=IntentFlag.RESOURCE_CREATION_PENDING_FLAG,
-        intent_conflict_message=conflict_message,
-    ) as latest_intent:
-        intent_id: Final[str] = uuid4().hex
-        if not latest_intent:
-            subscribed: bool = await forum_repo.check_subscription(
-                forum_id=forum_id, user_id=access_token["sid"]
+    subscribed: bool = await forum_repo.check_subscription(
+        forum_id=forum_id, user_id=access_token["sid"]
+    )
+    if subscribed:
+        raise EnrichedHTTPException(
+            409,
+            conflict_message,
+            hypermedia=single_link_hypermedia(
+                link_builder,
+                "unsubscribe_forum",
+                "unsubscribe",
+                HTTPMethod.DELETE,
+                forum_id=forum_id,
+            ),
+        )
+
+    forum_owner: UserResult | None = await cache_manager.distributed_get_or_load(
+        derive_cache_key(
+            NAME_SEPERATOR.join((ForumResult.resource_name, "owner")), forum_id
+        ),
+        partial(forum_repo.get_forum_owner, forum_id),
+        UserResult,
+    )
+
+    # NOTE: This should never happen
+    if not forum_owner:
+        raise HTTPException(500, "Failed to perform subscription")
+
+    subscription_time: Final[datetime] = datetime.now(UTC)
+    async with work_coordinator.external_work_context(forum_repo, inbox_repo):
+        counter_updates: tuple[DatabaseCounterUpdate, ...] = (
+            prepare_forum_subscription_counter_update(
+                forum_id, forum_owner.id_, EventName.FORUM_SUB
             )
-            if subscribed:
-                await cache_manager.set_intent(
-                    intent_id,
-                    str(access_token["sid"]),
-                    str(forum_id),
-                    ForumResult.resource_name,
-                    Action.SUB,
-                    IntentFlag.RESOURCE_CREATION_PENDING_FLAG,
-                )
-                raise EnrichedHTTPException(
-                    409,
-                    conflict_message,
-                    hypermedia=single_link_hypermedia(
-                        link_builder,
-                        "unsubscribe_forum",
-                        "unsubscribe",
-                        HTTPMethod.DELETE,
-                        forum_id=forum_id,
-                    ),
-                )
-
-        forum_owner: UserResult | None = await cache_manager.distributed_get_or_load(
-            derive_cache_key(
-                NAME_SEPERATOR.join((ForumResult.resource_name, "owner")), forum_id
-            ),
-            partial(forum_repo.get_forum_owner, forum_id),
-            UserResult,
         )
-
-        # NOTE: This should never happen
-        if not forum_owner:
-            raise HTTPException(500, "Failed to perform subscription")
-
-        counter_updates: tuple[CounterUpdate, ...] = (
-            CounterUpdate(
-                counter_group=derive_hashmap_name(
-                    ForumResult.resource_name, "subscriptions"
-                ),
-                cache_key=cache_key,
-                field_name="subscribers",
-                delta=1,
-            ),
-            CounterUpdate(
-                counter_group=derive_hashmap_name(UserResult.resource_name, "aura"),
-                cache_key=derive_cache_key(UserResult.resource_name, forum_owner.id_),
-                field_name="aura",
-                delta=1,
-            ),
-        )
-        intent_updates: tuple[IntentUpdate, ...] = (
-            IntentUpdate(
-                intent_name=create_intent_flag(
-                    ForumResult.resource_name,
-                    Action.SUB,
-                    str(access_token["sid"]),
-                    str(forum_id),
-                ),
-                intent_flag=IntentFlag.RESOURCE_CREATION_PENDING_FLAG,
-                intent_id=intent_id,
-            ),
-        )
-
         payload: ForumSubscriptionAssosciation = ForumSubscriptionAssosciation(
             user_id=access_token["sid"],
             forum_id=forum_id,
             time_subscribed=datetime.now(UTC),
         )
-
         subscription_event: Event = Event(
             name=EventName.FORUM_SUB,
             payload=payload,
-            side_effects=EventSideEffects(
-                counter_updates=counter_updates, intent_updates=intent_updates
-            ),
         )
-        await event_streamer.emit_user_event(StreamName.FORUMS, subscription_event)
-    return JSONResponse({"message": "Forum subscribed!"}, 202)
+        try:
+            await forum_repo.subscribe_to_forum(
+                forum_id, access_token["sid"], subscription_time
+            )
+        except UniquenessViolationError as e:
+            raise HTTPException(
+                409, f"Already subscribed to forum: {forum.name_}"
+            ) from e
+        await inbox_repo.insert_event(subscription_event, *counter_updates)
+
+    return JSONResponse({"message": f"Subscribed to forum: {forum.name_}"}, 202)
 
 
 @FORUMS.delete("/{forum_id}/subscriptions")
@@ -651,7 +624,10 @@ async def unsubscribe_forum(
     access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
     forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
+    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
+    work_coordinator: Annotated[
+        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
+    ],
     link_builder: Annotated[
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
@@ -666,98 +642,54 @@ async def unsubscribe_forum(
     if not forum:
         raise HTTPException(404, f"No forum with ID {forum_id} exists")
 
-    conflicting_message: str = f"Not subscribed to forum: {forum.name_}"
-    async with cache_manager.guard_action(
-        access_token["sid"],
-        forum_id,
-        ForumResult.resource_name,
-        Action.SUB,
-        conflicting_intent=IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-        intent_conflict_message=conflicting_message,
-    ) as latest_intent:
-        intent_id: Final[str] = uuid4().hex
+    if not await forum_repo.check_subscription(
+        forum_id=forum_id, user_id=access_token["sid"]
+    ):
+        raise EnrichedHTTPException(
+            409,
+            f"Not subscribed to forum: {forum.name_}",
+            hypermedia=single_link_hypermedia(
+                link_builder,
+                "subscribe_forum",
+                "subscribe",
+                HTTPMethod.POST,
+                forum_id=forum_id,
+            ),
+        )
 
-        if not latest_intent:
-            subscribed: bool = await forum_repo.check_subscription(
-                forum_id=forum_id, user_id=access_token["sid"]
+    forum_owner: UserResult | None = await cache_manager.distributed_get_or_load(
+        derive_cache_key(
+            NAME_SEPERATOR.join((ForumResult.resource_name, "owner")), forum_id
+        ),
+        partial(forum_repo.get_forum_owner, forum_id),
+        UserResult,
+    )
+
+    # NOTE: This should never happen
+    if not forum_owner:
+        raise HTTPException(500, "Failed to perform unsubscription")
+
+    unsubscription_time: Final[datetime] = datetime.now(UTC)
+    async with work_coordinator.external_work_context(forum_repo, inbox_repo):
+        counter_updates: tuple[DatabaseCounterUpdate, ...] = (
+            prepare_forum_subscription_counter_update(
+                forum_id, forum_owner.id_, EventName.FORUM_UNSUB
             )
-            if not subscribed:
-                await cache_manager.set_intent(
-                    intent_id,
-                    str(access_token["sid"]),
-                    str(forum_id),
-                    ForumResult.resource_name,
-                    Action.UNSUB,
-                    IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-                )
-                raise EnrichedHTTPException(
-                    409,
-                    conflicting_message,
-                    hypermedia=single_link_hypermedia(
-                        link_builder,
-                        "subscribe_forum",
-                        "subscribe",
-                        HTTPMethod.POST,
-                        forum_id=forum_id,
-                    ),
-                )
-
-        forum_owner: UserResult | None = await cache_manager.distributed_get_or_load(
-            derive_cache_key(
-                NAME_SEPERATOR.join((ForumResult.resource_name, "owner")), forum_id
-            ),
-            partial(forum_repo.get_forum_owner, forum_id),
-            UserResult,
         )
-
-        # NOTE: This should never happen
-        if not forum_owner:
-            raise HTTPException(500, "Failed to perform unsubscription")
-
-        counter_updates: tuple[CounterUpdate, ...] = (
-            CounterUpdate(
-                counter_group=derive_hashmap_name(
-                    ForumResult.resource_name, "subscriptions"
-                ),
-                cache_key=cache_key,
-                field_name="subscribers",
-                delta=-1,
-            ),
-            CounterUpdate(
-                counter_group=derive_hashmap_name(UserResult.resource_name, "aura"),
-                cache_key=derive_cache_key(UserResult.resource_name, forum_owner.id_),
-                field_name="aura",
-                delta=-1,
-            ),
-        )
-        intent_updates: tuple[IntentUpdate, ...] = (
-            IntentUpdate(
-                intent_name=create_intent_flag(
-                    ForumResult.resource_name,
-                    Action.UNSUB,
-                    str(access_token["sid"]),
-                    str(forum_id),
-                ),
-                intent_flag=IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-                intent_id=intent_id,
-            ),
-        )
-
         payload: ForumSubscriptionAssosciation = ForumSubscriptionAssosciation(
             user_id=access_token["sid"],
             forum_id=forum_id,
-            time_subscribed=datetime.now(UTC),
+            time_subscribed=unsubscription_time,
         )
-        unsubscription_event: Event = Event(
-            name=EventName.FORUM_UNSUB,
-            payload=payload,
-            side_effects=EventSideEffects(
-                counter_updates=counter_updates, intent_updates=intent_updates
-            ),
-        )
+        unsubscription_event: Event = Event(name=EventName.FORUM_UNSUB, payload=payload)
 
-        await event_streamer.emit_user_event(StreamName.FORUMS, unsubscription_event)
-    return JSONResponse({"message": "Forum unsubscribed!"}, 202)
+        try:
+            await forum_repo.unsubscribe_to_forum(forum_id, access_token["sid"])
+        except ResourceDeletedError as e:
+            raise HTTPException(409, str(e)) from e
+        await inbox_repo.insert_event(unsubscription_event, *counter_updates)
+
+    return JSONResponse({"message": f"Unsubsribed from forum: {forum.name_}"}, 202)
 
 
 @FORUMS.patch("/{forum_id}")

@@ -13,6 +13,10 @@ from sqlalchemy import (
     update,
 )
 
+from resource_server.datastructures.exceptions import (
+    ResourceDeletedError,
+    UniquenessViolationError,
+)
 from resource_server.datastructures.requests import SortOption
 from resource_server.models.data_transport.forum import (
     ForumAdminResult,
@@ -28,6 +32,7 @@ from resource_server.models.database import (
 )
 from resource_server.repositories.domain import AbstractResourceWorkRepository
 from resource_server.repositories.user import UserResult
+from resource_server.utils.helpers import normalize_optional_datetime
 
 
 @dataclass(slots=True)
@@ -295,3 +300,51 @@ class ForumRepository(AbstractResourceWorkRepository):
             )
 
             return [ForumResult.construct_from_orm(forum) for forum in forums]
+
+    async def soft_delete_forum(
+        self,
+        forum_id: int,
+        deletion_time: datetime | None = None,
+        raise_on_misisng: bool = True,
+    ) -> None:
+        async with self._work_scoped_session() as session:
+            result = (
+                await session.execute(
+                    update(Forum)
+                    .where(Forum.id_ == forum_id, Forum.time_deleted.is_(None))
+                    .values(deleted=True, time_deleted=deletion_time)
+                    .returning(Forum.id_)
+                )
+            ).scalar_one_or_none()
+        if result is None and raise_on_misisng:
+            raise UniquenessViolationError("Forum already deleted")
+
+    async def subscribe_to_forum(
+        self, forum_id: int, user_id: int, time_subscribed: datetime | None = None
+    ) -> None:
+        async with self._work_scoped_session() as session:
+            await session.execute(
+                insert(ForumSubscription).values(
+                    user_id=user_id,
+                    forum_id=forum_id,
+                    time_subscribed=normalize_optional_datetime(time_subscribed),
+                )
+            )
+
+    async def unsubscribe_to_forum(
+        self, forum_id: int, user_id: int, raise_on_missing: bool = True
+    ) -> None:
+        async with self._work_scoped_session() as session:
+            result: int | None = (
+                await session.execute(
+                    delete(ForumSubscription)
+                    .where(
+                        ForumSubscription.user_id == user_id,
+                        ForumSubscription.forum_id == forum_id,
+                    )
+                    .returning(ForumSubscription.user_id)
+                )
+            ).scalar_one_or_none()
+
+            if not result and raise_on_missing:
+                raise ResourceDeletedError("Forum already unsubscribed from")
