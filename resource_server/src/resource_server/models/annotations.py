@@ -56,7 +56,7 @@ type forum_description_annotation = Annotated[
 type strong_entity_pk_annotation = Annotated[int, Field(ge=1, frozen=True)]
 
 type post_body_annotation = Annotated[
-    str,
+    str | None,
     BeforeValidator(lambda x: x.strip()),
     Field(max_length=PostConstants.BODY_MAX_LENGTH, frozen=True),
 ]
