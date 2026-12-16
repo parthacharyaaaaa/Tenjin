@@ -29,6 +29,7 @@ from resource_auxillary.strings import (
     EventName,
 )
 
+from resource_server.datastructures.exceptions import UniquenessViolationError
 from resource_server.depedencies.local import (
     get_cache_manager,
     get_comment_repository,
@@ -165,7 +166,9 @@ async def delete_comment(
             raise HTTPException(403, "Insufficient permissions to delete comment")
 
     async with work_coordinator.external_work_context(comment_repo, inbox_repo):
-        await comment_repo.soft_delete_comment(comment_id)
+        deletion_result: int | None = await comment_repo.soft_delete_comment(comment_id)
+        if not deletion_result:
+            raise HTTPException(410, "Comment already deleted")
         counter_updates: tuple[DatabaseCounterUpdate, ...] = (
             prepare_entity_existence_update(
                 comment_id, access_token["sid"], EventName.COMMENT_DELETE
@@ -177,7 +180,7 @@ async def delete_comment(
         )
         await inbox_repo.insert_event(deletion_event, *counter_updates)
 
-    return JSONResponse({"message": "Comment queued for deletion"}, 202)
+    return JSONResponse({"message": "Comment deleted"}, 202)
 
 
 @COMMENTS.post("/{comment_id}/votes")
@@ -252,9 +255,12 @@ async def vote_comment(
             name=EventName.COMMENT_VOTE,
             payload=payload,
         )
-        await comment_repo.vote_on_comment(
-            comment_id, access_token["sid"], vote_model.vote
-        )
+        try:
+            await comment_repo.vote_on_comment(
+                comment_id, access_token["sid"], vote_model.vote
+            )
+        except UniquenessViolationError as e:
+            raise HTTPException(409, "Duplicate vote") from e
         await inbox_repo.insert_event(vote_event, *counter_updates)
 
     return JSONResponse({"message": "Voted"}, 202)
@@ -325,6 +331,11 @@ async def unvote_comment(
             name=EventName.COMMENT_UNVOTE,
             payload=payload,
         )
+        unvote_result: bool = await comment_repo.unvote_comment(
+            comment_id, access_token["sid"]
+        )
+        if not unvote_result:
+            raise HTTPException(410, "Comment deleted")
         await inbox_repo.insert_event(vote_event, *counter_updates)
 
     return JSONResponse({"message": "Removed vote"}, 202)
@@ -384,13 +395,16 @@ async def report_comment(
             report_time=report_time,
         )
         event: Event = Event(name=EventName.COMMENT_REPORT, payload=payload)
-        await comment_repo.report_comment(
-            comment_id,
-            access_token["sid"],
-            report_model.tag,
-            report_model.description,
-            report_time,
-        )
+        try:
+            await comment_repo.report_comment(
+                comment_id,
+                access_token["sid"],
+                report_model.tag,
+                report_model.description,
+                report_time,
+            )
+        except UniquenessViolationError as e:
+            raise HTTPException(409, conflict_message) from e
         await inbox_repo.insert_event(event, *counter_updates)
 
     return JSONResponse({"message": "post reported", "report_time": report_time}, 202)

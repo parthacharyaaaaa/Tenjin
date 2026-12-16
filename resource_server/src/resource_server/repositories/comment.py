@@ -4,8 +4,9 @@ from datetime import datetime
 from sqlalchemy import Row, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import Insert
-from sqlalchemy.sql.expression import insert, update
+from sqlalchemy.sql.expression import delete, insert, update
 
+from resource_server.datastructures.exceptions import UniquenessViolationError
 from resource_server.models.data_transport.comment import CommentResult
 from resource_server.models.database import Comment, CommentReport, CommentVote, User
 from resource_server.models.database_enums import ReportTags
@@ -103,18 +104,30 @@ class CommentRepository(AbstractResourceWorkRepository):
 
     async def soft_delete_comment(
         self, comment_id: int, deletion_time: datetime | None = None
-    ) -> None:
+    ) -> int | None:
         async with self._work_scoped_session() as session:
-            await session.execute(
-                update(Comment)
-                .where(Comment.id_ == comment_id)
-                .values(
-                    deleted=True,
-                    time_deleted=normalize_optional_datetime(deletion_time),
+            return (
+                await session.execute(
+                    update(Comment)
+                    .where(
+                        (Comment.id_ == comment_id) & (Comment.time_deleted.is_(None))
+                    )
+                    .values(
+                        deleted=True,
+                        time_deleted=normalize_optional_datetime(deletion_time),
+                    )
+                    .returning(Comment.id_)
                 )
-            )
+            ).scalar_one_or_none()
 
-    async def vote_on_comment(self, comment_id: int, user_id: int, vote: bool) -> None:
+    async def vote_on_comment(
+        self,
+        comment_id: int,
+        user_id: int,
+        vote: bool,
+        *,
+        raise_on_duplicate: bool = True,
+    ) -> None:
         async with self._work_scoped_session() as session:
             stmt: Insert = postgresql.insert(CommentVote).values(
                 vote_type=vote, voter_id=user_id, comment_id=comment_id
@@ -122,8 +135,13 @@ class CommentRepository(AbstractResourceWorkRepository):
             stmt.on_conflict_do_update(
                 index_elements=(CommentVote.voter_id, CommentVote.comment_id),
                 set_={CommentVote.vote_type: vote},
+                where=CommentVote.vote_type != vote,
             )
-            await session.execute(stmt)
+            result = (
+                await session.execute(stmt.returning(CommentVote.voter_id))
+            ).scalar_one_or_none()
+            if result and raise_on_duplicate:
+                raise UniquenessViolationError("Vote already casted")
 
     async def report_comment(
         self,
@@ -142,4 +160,19 @@ class CommentRepository(AbstractResourceWorkRepository):
                     report_description=report_description,
                     report_time=normalize_optional_datetime(report_time),
                 )
+            )
+
+    async def unvote_comment(self, comment_id: int, user_id: int) -> bool:
+        async with self._work_scoped_session() as session:
+            return bool(
+                (
+                    await session.execute(
+                        delete(CommentVote)
+                        .where(
+                            (CommentVote.voter_id == user_id)
+                            & (CommentVote.comment_id == comment_id)
+                        )
+                        .returning(CommentVote.comment_id)
+                    )
+                ).scalar_one_or_none()
             )
