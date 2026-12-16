@@ -88,7 +88,7 @@ class ReportModel(BaseModel):
 
 
 class VoteModel(BaseModel):
-    vote: Annotated[Literal[1, -1], Field(frozen=True)]
+    vote: Annotated[bool, Field(frozen=True)]
 
 
 class CommentModel(BaseModel):
