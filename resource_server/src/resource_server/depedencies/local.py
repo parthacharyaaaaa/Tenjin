@@ -4,6 +4,7 @@ from typing import AsyncGenerator, Final
 
 from auxillary.data_structures.enriched.link_builder import HypermediaLinkBuilder
 from auxillary.data_structures.locks.lock import RedisInstanceLockFactory
+from auxillary.data_structures.uow import MultiRepositoryWorkCoordinator
 from fastapi import Request
 from redis.asyncio import Redis
 from sqlalchemy import Engine, create_engine, select
@@ -20,6 +21,7 @@ from resource_server.models.database import Genre
 from resource_server.repositories.anime import AnimeRepository
 from resource_server.repositories.comment import CommentRepository
 from resource_server.repositories.forum import ForumRepository
+from resource_server.repositories.inbox import InboxRepository
 from resource_server.repositories.posts import PostRepository
 from resource_server.repositories.user import UserRepository
 from resource_server.subsystems.cache_manager import CacheManager
@@ -167,3 +169,13 @@ def get_user_repository() -> UserRepository:
 @lru_cache(maxsize=1)
 def get_comment_repository() -> CommentRepository:
     return CommentRepository(get_database_session_maker())
+
+
+@lru_cache(maxsize=1)
+def get_inbox_repository() -> InboxRepository:
+    return InboxRepository(get_database_session_maker())
+
+
+@lru_cache(maxsize=1)
+def get_multirepository_work_coordinator() -> MultiRepositoryWorkCoordinator:
+    return MultiRepositoryWorkCoordinator(get_database_session_maker())
