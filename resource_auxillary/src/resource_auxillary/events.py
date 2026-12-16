@@ -103,13 +103,13 @@ class EventSideEffects(BaseModel):
 
 
 class Event(BaseModel):
+    model_config = ConfigDict(
+        frozen=True, arbitrary_types_allowed=False, extra="forbid"
+    )
     name: Annotated[
         EventName, Field(frozen=True), BeforeValidator(lambda x: x.strip().upper())
     ]
     payload: Annotated[dict[str, Any], Field(default_factory=dict)]
-    side_effects: Annotated[
-        EventSideEffects, Field(frozen=True, default_factory=EventSideEffects)
-    ]
     creation_time: Annotated[
         datetime, Field(frozen=True, default_factory=partial(datetime.now, tz=UTC))
     ]
