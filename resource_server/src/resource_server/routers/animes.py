@@ -2,11 +2,11 @@ from datetime import UTC, datetime
 from functools import partial
 from http import HTTPMethod
 from typing import Annotated, Final
-from uuid import uuid4
 
 from auxillary.data_structures.enriched.exceptions import EnrichedHTTPException
 from auxillary.data_structures.enriched.link_builder import HypermediaLinkBuilder
 from auxillary.data_structures.enriched.response import EnrichedJSONResponse
+from auxillary.data_structures.uow import MultiRepositoryWorkCoordinator
 from auxillary.utils import (
     json_repr,
     to_base64url,
@@ -14,29 +14,30 @@ from auxillary.utils import (
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from resource_auxillary.cache import (
-    create_intent_flag,
     derive_cache_key,
-    derive_hashmap_name,
 )
 from resource_auxillary.datastructures.payloads.assosciation import (
     AnimeSubscriptionAssosciation,
 )
 from resource_auxillary.events import (
-    CounterUpdate,
+    DatabaseCounterUpdate,
     Event,
-    EventSideEffects,
-    IntentUpdate,
 )
-from resource_auxillary.strings import Action, EventName, IntentFlag, StreamName
+from resource_auxillary.strings import EventName
 
 from resource_server.config.app_config import AppConfig
+from resource_server.datastructures.exceptions import (
+    ResourceDeletedError,
+    UniquenessViolationError,
+)
 from resource_server.depedencies.local import (
     get_anime_repository,
     get_app_config,
     get_cache_manager,
-    get_event_streamer,
     get_forum_repository,
     get_hypermedia_link_builder,
+    get_inbox_repository,
+    get_multirepository_work_coordinator,
 )
 from resource_server.depedencies.request import (
     anime_genres_preprocessor,
@@ -46,14 +47,16 @@ from resource_server.depedencies.request import (
 )
 from resource_server.models.database import (
     Anime,
-    AnimeSubscription,
     Forum,
     Genre,
 )
+from resource_server.models.events.counters import (
+    prepare_anime_subscription_counter_update,
+)
 from resource_server.repositories.anime import AnimeRepository, AnimeResult
 from resource_server.repositories.forum import ForumRepository, ForumResult
+from resource_server.repositories.inbox import InboxRepository
 from resource_server.subsystems.cache_manager import CacheManager
-from resource_server.subsystems.event_streamer import EventStreamer
 from resource_server.utils.hypermedia import (
     anime_hypermedia,
     paginated_collection_hypermedia,
@@ -97,8 +100,11 @@ async def sub_anime(
     anime_id: int,
     access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
     anime_repo: Annotated[AnimeRepository, Depends(get_anime_repository)],
+    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
+    work_coordinator: Annotated[
+        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
+    ],
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
     builder: Annotated[HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)],
 ) -> JSONResponse:
     cache_key: Final[str] = derive_cache_key(AnimeResult.resource_name, anime_id)
@@ -119,80 +125,47 @@ async def sub_anime(
         )
 
     conflict_message: str = f"Already subscribed to anime {anime.title}"
-    async with cache_manager.guard_action(
-        access_token["sid"],
-        anime_id,
-        AnimeResult.resource_name,
-        Action.SUB,
-        conflicting_intent=IntentFlag.RESOURCE_CREATION_PENDING_FLAG,
-        intent_conflict_message=conflict_message,
-    ) as latest_intent:
-        intent_id: Final[str] = uuid4().hex
-        if not latest_intent:
-            subscription: bool = await anime_repo.check_subscription(
-                anime_id, access_token["sid"]
-            )
-            if subscription:
-                await cache_manager.set_intent(
-                    intent_id,
-                    str(access_token["sid"]),
-                    str(anime_id),
-                    AnimeSubscription.__tablename__,
-                    Action.SUB,
-                    IntentFlag.RESOURCE_CREATION_PENDING_FLAG,
-                )
-                raise EnrichedHTTPException(
-                    409,
-                    conflict_message,
-                    hypermedia=single_link_hypermedia(
-                        builder,
-                        "unsub_anime",
-                        "unsubscribe",
-                        HTTPMethod.DELETE,
-                        anime_id=anime_id,
-                    ),
-                )
-
-        counter_updates: tuple[CounterUpdate, ...] = (
-            CounterUpdate(
-                counter_group=derive_hashmap_name(
-                    AnimeResult.resource_name, "subscriptions"
-                ),
-                cache_key=cache_key,
-                field_name="subscribers",
-                delta=1,
-            ),
-        )
-        intent_updates: tuple[IntentUpdate, ...] = (
-            IntentUpdate(
-                intent_name=create_intent_flag(
-                    AnimeResult.resource_name,
-                    Action.SUB,
-                    str(access_token["sid"]),
-                    str(anime_id),
-                ),
-                intent_flag=IntentFlag.RESOURCE_CREATION_PENDING_FLAG,
-                intent_id=intent_id,
+    subscription: bool = await anime_repo.check_subscription(
+        anime_id, access_token["sid"]
+    )
+    if subscription:
+        raise EnrichedHTTPException(
+            409,
+            conflict_message,
+            hypermedia=single_link_hypermedia(
+                builder,
+                "unsub_anime",
+                "unsubscribe",
+                HTTPMethod.DELETE,
+                anime_id=anime_id,
             ),
         )
 
+    time_subscribed: Final[datetime] = datetime.now(UTC)
+    async with work_coordinator.external_work_context(anime_repo, inbox_repo):
+        counter_updates: tuple[DatabaseCounterUpdate, ...] = (
+            prepare_anime_subscription_counter_update(anime_id, EventName.ANIME_SUB)
+        )
         payload = AnimeSubscriptionAssosciation(
             anime_id=anime_id,
             user_id=access_token["sid"],
-            time_subscribed=datetime.now(UTC),
+            time_subscribed=time_subscribed,
         )
-
         subscription_event: Event = Event(
             name=EventName.ANIME_SUB,
             payload=payload,
-            side_effects=EventSideEffects(
-                counter_updates=counter_updates, intent_updates=intent_updates
-            ),
         )
+        try:
+            await anime_repo.subscribe_to_anime(
+                anime_id, access_token["sid"], time_subscribed
+            )
+        except UniquenessViolationError as e:
+            raise HTTPException(
+                409, f"Already subscribed to anime: {anime.title}"
+            ) from e
+        await inbox_repo.insert_event(subscription_event, *counter_updates)
 
-        await event_streamer.emit_user_event(StreamName.ANIMES, subscription_event)
-
-    return JSONResponse({"message": "subscribed!"}, 202)
+    return JSONResponse({"message": f"subscribed to {anime.title}!"}, 202)
 
 
 @ANIMES.delete("/{anime_id}/subscriptions")
@@ -200,8 +173,11 @@ async def unsub_anime(
     anime_id: int,
     access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
     anime_repo: Annotated[AnimeRepository, Depends(get_anime_repository)],
+    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
+    work_coordinator: Annotated[
+        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
+    ],
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
     builder: Annotated[HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)],
 ) -> JSONResponse:
     cache_key: Final[str] = derive_cache_key(Anime.__tablename__, anime_id)
@@ -222,67 +198,30 @@ async def unsub_anime(
         )
 
     conflict_message: str = f"Not subscribed to anime {anime.title}"
-    async with cache_manager.guard_action(
-        access_token["sid"],
-        anime_id,
-        AnimeResult.resource_name,
-        Action.SUB,
-        conflicting_intent=IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-        intent_conflict_message=conflict_message,
-    ) as latest_intent:
-        intent_id: Final[str] = uuid4().hex
-        if not latest_intent and await anime_repo.check_subscription(
-            anime_id, access_token["sid"]
-        ):
-            await cache_manager.set_intent(
-                intent_id,
-                str(access_token["sid"]),
-                str(anime_id),
-                AnimeSubscription.__tablename__,
-                Action.UNSUB,
-                IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-            )
-            raise HTTPException(409, conflict_message)
+    if not await anime_repo.check_subscription(anime_id, access_token["sid"]):
+        raise HTTPException(409, conflict_message)
 
-        counter_updates: tuple[CounterUpdate, ...] = (
-            CounterUpdate(
-                counter_group=derive_hashmap_name(
-                    AnimeResult.resource_name, "subscriptions"
-                ),
-                cache_key=cache_key,
-                field_name="subscribers",
-                delta=-1,
-            ),
+    async with work_coordinator.external_work_context(inbox_repo, anime_repo):
+        counter_updates: tuple[DatabaseCounterUpdate, ...] = (
+            prepare_anime_subscription_counter_update(anime_id, EventName.ANIME_UNSUB)
         )
-        intent_updates: tuple[IntentUpdate, ...] = (
-            IntentUpdate(
-                intent_name=create_intent_flag(
-                    AnimeResult.resource_name,
-                    Action.SUB,
-                    str(access_token["sid"]),
-                    str(anime_id),
-                ),
-                intent_flag=IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-                intent_id=intent_id,
-            ),
-        )
-
         payload = AnimeSubscriptionAssosciation(
             anime_id=anime_id,
             user_id=access_token["sid"],
             time_subscribed=datetime.now(UTC),
         )
-
         subscription_event: Event = Event(
             name=EventName.ANIME_UNSUB,
             payload=payload,
-            side_effects=EventSideEffects(
-                counter_updates=counter_updates, intent_updates=intent_updates
-            ),
         )
 
-        await event_streamer.emit_user_event(StreamName.ANIMES, subscription_event)
-    return JSONResponse({"message": "unsubscribed!"}, 202)
+        try:
+            await anime_repo.unsubscribe_to_anime(anime_id, access_token["sid"])
+        except ResourceDeletedError as e:
+            raise HTTPException(410, "Already unsubscribed") from e
+        await inbox_repo.insert_event(subscription_event, *counter_updates)
+
+    return JSONResponse({"message": f"Unsubscribed from anime: {anime.title}"}, 202)
 
 
 @ANIMES.get("/")

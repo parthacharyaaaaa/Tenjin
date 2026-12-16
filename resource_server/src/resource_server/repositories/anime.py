@@ -1,10 +1,15 @@
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Callable, Sequence
 
 from sqlalchemy import ColumnElement, Row, UnaryExpression, and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.expression import delete, insert
 
+from resource_server.datastructures.exceptions import (
+    ResourceDeletedError,
+)
 from resource_server.datastructures.requests import SortOption
 from resource_server.models.data_transport.anime import AnimeResult
 from resource_server.models.database import (
@@ -15,6 +20,7 @@ from resource_server.models.database import (
     StreamLink,
 )
 from resource_server.repositories.domain import AbstractResourceWorkRepository
+from resource_server.utils.helpers import normalize_optional_datetime
 
 
 @dataclass(slots=True)
@@ -243,3 +249,30 @@ class AnimeRepository(AbstractResourceWorkRepository):
                 )
                 for anime in animes
             ]
+
+    async def subscribe_to_anime(
+        self, anime_id: int, user_id: int, subscription_time: datetime | None = None
+    ) -> None:
+        async with self._work_scoped_session() as session:
+            await session.execute(
+                insert(AnimeSubscription).values(
+                    user_id=user_id,
+                    anime_id=anime_id,
+                    time_subscribed=normalize_optional_datetime(subscription_time),
+                )
+            )
+
+    async def unsubscribe_to_anime(
+        self, anime_id: int, user_id: int, raise_on_missing: bool = True
+    ) -> None:
+        async with self._work_scoped_session() as session:
+            result = await session.execute(
+                delete(AnimeSubscription)
+                .where(
+                    AnimeSubscription.user_id == user_id,
+                    AnimeSubscription.anime_id == anime_id,
+                )
+                .returning(AnimeSubscription.anime_id)
+            )
+        if result.scalar_one_or_none() is not None and raise_on_missing:
+            raise ResourceDeletedError("Anime already unsubscribed")

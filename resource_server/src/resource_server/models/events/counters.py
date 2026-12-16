@@ -95,7 +95,7 @@ def prepare_forum_subscription_counter_update(
 
 def prepare_anime_subscription_counter_update(
     anime_primary_key: int,
-    event_type: Literal[EventName.FORUM_SUB, EventName.FORUM_UNSUB],
+    event_type: Literal[EventName.ANIME_SUB, EventName.ANIME_UNSUB],
 ) -> tuple[DatabaseCounterUpdate, ...]:
     event_data: t_counter_update_data = EVENT_COUNTER_UPDATE_DATA_MAPPING[event_type]
     return (
