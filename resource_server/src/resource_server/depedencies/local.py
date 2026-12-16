@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import (
 from sqlalchemy.orm import Session, sessionmaker
 
 from resource_server.config.app_config import AppConfig
+from resource_server.datastructures.exceptions import DATABASE_EXCEPTION_MAPPING
 from resource_server.models.database import Genre
 from resource_server.repositories.anime import AnimeRepository
 from resource_server.repositories.comment import CommentRepository
@@ -148,32 +149,32 @@ async def get_genres() -> list[Genre]:
 
 @lru_cache(maxsize=1)
 def get_anime_repository() -> AnimeRepository:
-    return AnimeRepository(get_database_session_maker())
+    return AnimeRepository(get_database_session_maker(), DATABASE_EXCEPTION_MAPPING)
 
 
 @lru_cache(maxsize=1)
 def get_forum_repository() -> ForumRepository:
-    return ForumRepository(get_database_session_maker())
+    return ForumRepository(get_database_session_maker(), DATABASE_EXCEPTION_MAPPING)
 
 
 @lru_cache(maxsize=1)
 def get_post_repository() -> PostRepository:
-    return PostRepository(get_database_session_maker())
+    return PostRepository(get_database_session_maker(), DATABASE_EXCEPTION_MAPPING)
 
 
 @lru_cache(maxsize=1)
 def get_user_repository() -> UserRepository:
-    return UserRepository(get_database_session_maker())
+    return UserRepository(get_database_session_maker(), DATABASE_EXCEPTION_MAPPING)
 
 
 @lru_cache(maxsize=1)
 def get_comment_repository() -> CommentRepository:
-    return CommentRepository(get_database_session_maker())
+    return CommentRepository(get_database_session_maker(), DATABASE_EXCEPTION_MAPPING)
 
 
 @lru_cache(maxsize=1)
 def get_inbox_repository() -> InboxRepository:
-    return InboxRepository(get_database_session_maker())
+    return InboxRepository(get_database_session_maker(), DATABASE_EXCEPTION_MAPPING)
 
 
 @lru_cache(maxsize=1)

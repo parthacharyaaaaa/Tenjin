@@ -1,15 +1,15 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from auxillary.data_structures.repository import AbstractWorkRepository
 from sqlalchemy import ColumnElement, Row, and_, delete, insert, select, update
 
 from resource_server.models.data_transport.user import PrivateUserResult, UserResult
 from resource_server.models.database import PasswordRecoveryToken, User
+from resource_server.repositories.domain import AbstractResourceWorkRepository
 
 
 @dataclass(slots=True)
-class UserRepository(AbstractWorkRepository):
+class UserRepository(AbstractResourceWorkRepository):
     async def add_user(
         self, username: str, email: str, password: bytes | bytearray
     ) -> UserResult:

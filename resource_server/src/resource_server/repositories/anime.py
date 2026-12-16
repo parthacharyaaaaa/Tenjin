@@ -2,7 +2,6 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
-from auxillary.data_structures.repository import AbstractWorkRepository
 from sqlalchemy import ColumnElement, Row, UnaryExpression, and_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,10 +14,11 @@ from resource_server.models.database import (
     Genre,
     StreamLink,
 )
+from resource_server.repositories.domain import AbstractResourceWorkRepository
 
 
 @dataclass(slots=True)
-class AnimeRepository(AbstractWorkRepository):
+class AnimeRepository(AbstractResourceWorkRepository):
     async def get_anime(self, anime_id: int) -> AnimeResult | None:
         async with self._work_scoped_session() as session:
             anime: Anime | None = (

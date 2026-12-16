@@ -2,17 +2,17 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from auxillary.data_structures.repository import AbstractWorkRepository
 from sqlalchemy import Row, select, update
 
 from resource_server.datastructures.requests import SortOption
 from resource_server.models.data_transport.posts import PostResult
 from resource_server.models.database import Post, PostReport, PostSave, PostVote, User
 from resource_server.models.database_enums import ReportTags
+from resource_server.repositories.domain import AbstractResourceWorkRepository
 
 
 @dataclass(slots=True)
-class PostRepository(AbstractWorkRepository):
+class PostRepository(AbstractResourceWorkRepository):
     async def get_post(self, post_id: int) -> PostResult | None:
         async with self._work_scoped_session() as session:
             result: Row[tuple[Post, str]] | None = (

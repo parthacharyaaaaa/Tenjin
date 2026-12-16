@@ -1,14 +1,14 @@
 from typing import Final, Literal, overload
 
-from auxillary.data_structures.repository import AbstractWorkRepository
 from resource_auxillary.events import DatabaseCounterUpdate, DownstreamDeletion, Event
 from resource_auxillary.models.events.registry import SUBEVENT_TYPE_MAPPING
 from sqlalchemy.sql.expression import insert
 
 from resource_server.models.database import EventDelivery, InboxEvent
+from resource_server.repositories.domain import AbstractResourceWorkRepository
 
 
-class InboxRepository(AbstractWorkRepository):
+class InboxRepository(AbstractResourceWorkRepository):
     @overload
     async def insert_event(
         self,

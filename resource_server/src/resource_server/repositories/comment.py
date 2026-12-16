@@ -1,7 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-from auxillary.data_structures.repository import AbstractWorkRepository
 from sqlalchemy import Row, select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects.postgresql import Insert
@@ -10,13 +9,14 @@ from sqlalchemy.sql.expression import insert, update
 from resource_server.models.data_transport.comment import CommentResult
 from resource_server.models.database import Comment, CommentReport, CommentVote, User
 from resource_server.models.database_enums import ReportTags
+from resource_server.repositories.domain import AbstractResourceWorkRepository
 from resource_server.utils.helpers import normalize_optional_datetime
 
 type t_comment_result = Row[tuple[Comment, int, str]]
 
 
 @dataclass(slots=True)
-class CommentRepository(AbstractWorkRepository):
+class CommentRepository(AbstractResourceWorkRepository):
     async def get_comment(self, comment_id: int) -> CommentResult | None:
         async with self._work_scoped_session() as session:
             result: t_comment_result | None = (

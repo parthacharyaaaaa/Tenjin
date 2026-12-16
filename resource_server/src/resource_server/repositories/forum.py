@@ -2,7 +2,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Literal, overload
 
-from auxillary.data_structures.repository import AbstractWorkRepository
 from sqlalchemy import (
     ColumnElement,
     Row,
@@ -27,11 +26,12 @@ from resource_server.models.database import (
     ForumSubscription,
     User,
 )
+from resource_server.repositories.domain import AbstractResourceWorkRepository
 from resource_server.repositories.user import UserResult
 
 
 @dataclass(slots=True)
-class ForumRepository(AbstractWorkRepository):
+class ForumRepository(AbstractResourceWorkRepository):
     async def get_forum(self, forum_id: int) -> ForumResult | None:
         async with self._work_scoped_session() as session:
             forum: Forum | None = (
