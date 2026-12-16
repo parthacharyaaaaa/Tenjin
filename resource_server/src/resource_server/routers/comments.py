@@ -6,53 +6,51 @@ from uuid import uuid4
 
 from auxillary.data_structures.enriched.exceptions import EnrichedHTTPException
 from auxillary.data_structures.enriched.link_builder import HypermediaLinkBuilder
+from auxillary.data_structures.uow import MultiRepositoryWorkCoordinator
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from resource_auxillary.cache import (
-    create_intent_flag,
     derive_cache_key,
-    derive_hashmap_name,
 )
 from resource_auxillary.datastructures.payloads.assosciation import (
     CommentReportAssosciation,
     CommentVoteAssosciation,
 )
 from resource_auxillary.datastructures.payloads.standalone import (
-    CommentCreation,
     CommentDeletion,
 )
 from resource_auxillary.events import (
-    CounterUpdate,
+    DatabaseCounterUpdate,
     Event,
-    EventSideEffects,
-    IntentUpdate,
 )
 from resource_auxillary.strings import (
     NAME_SEPERATOR,
     Action,
     EventName,
-    IntentFlag,
-    StreamName,
 )
 
 from resource_server.depedencies.local import (
     get_cache_manager,
     get_comment_repository,
-    get_event_streamer,
     get_forum_repository,
     get_hypermedia_link_builder,
+    get_inbox_repository,
+    get_multirepository_work_coordinator,
     get_post_repository,
 )
 from resource_server.depedencies.request import validate_access_token
 from resource_server.models.admin_permissions import AdminPermissions, check_permission
-from resource_server.models.database import CommentVote
+from resource_server.models.events.counters import (
+    prepare_entity_existence_update,
+    prepare_entity_report_update,
+    prepare_vote_counter_update,
+)
 from resource_server.models.requests import CommentModel, ReportModel, VoteModel
 from resource_server.repositories.comment import CommentRepository, CommentResult
 from resource_server.repositories.forum import ForumAdminResult, ForumRepository
+from resource_server.repositories.inbox import InboxRepository
 from resource_server.repositories.posts import PostRepository, PostResult
-from resource_server.repositories.user import UserResult
 from resource_server.subsystems.cache_manager import CacheManager
-from resource_server.subsystems.event_streamer import EventStreamer
 from resource_server.utils.hypermedia import single_link_hypermedia
 from resource_server.utils.typing import StandardAccessTokenClaims
 
@@ -65,8 +63,12 @@ async def comment_on_post(
     access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
     comment_model: CommentModel,
     post_repo: Annotated[PostRepository, Depends(get_post_repository)],
+    comment_repo: Annotated[CommentRepository, Depends(get_comment_repository)],
+    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
+    work_coordinator: Annotated[
+        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
+    ],
 ) -> JSONResponse:
     post_cache_key: Final[str] = derive_cache_key(PostResult.resource_name, post_id)
 
@@ -90,40 +92,17 @@ async def comment_on_post(
     if lock or latest_intent:
         raise HTTPException(409, "Identical request being processed")
 
-    counter_updates: tuple[CounterUpdate, ...] = (
-        CounterUpdate(
-            counter_group=derive_hashmap_name(
-                PostResult.resource_name, "total_comments"
-            ),
-            cache_key=derive_cache_key(PostResult.resource_name, post_id),
-            field_name="total_comments",
-            delta=1,
-        ),
-        CounterUpdate(
-            counter_group=derive_hashmap_name(
-                UserResult.resource_name, "total_comments"
-            ),
-            cache_key=derive_cache_key(UserResult.resource_name, access_token["sid"]),
-            field_name="total_comments",
-            delta=1,
-        ),
-    )
-
-    comment_payload: CommentCreation = CommentCreation(
-        author_id=access_token["sid"],
-        parent_forum=post.forum_id,
-        parent_post=post.id_,
-        body=comment_model.body,
-        time_created=datetime.now(UTC),
-    )
-
-    deletion_event: Event = Event(
-        name=EventName.COMMENT_CREATE,
-        payload=comment_payload,
-        side_effects=EventSideEffects(counter_updates=counter_updates),
-    )
-
-    await event_streamer.emit_user_event(StreamName.COMMENTS, deletion_event)
+    async with work_coordinator.external_work_context(comment_repo, inbox_repo):
+        comment_id: Final[int] = await comment_repo.create_comment(
+            access_token["sid"], post.forum_id, post.id_, comment_model.body
+        )
+        counter_updates: tuple[DatabaseCounterUpdate, ...] = (
+            prepare_entity_existence_update(
+                comment_id, access_token["sid"], EventName.COMMENT_CREATE
+            )
+        )
+        event: Event = Event(name=EventName.COMMENT_CREATE)
+        await inbox_repo.insert_event(event, *counter_updates)
     return JSONResponse({"message": "Comment created"}, 202)
 
 
@@ -135,7 +114,10 @@ async def delete_comment(
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
     comment_repo: Annotated[CommentRepository, Depends(get_comment_repository)],
     forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
+    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
+    work_coordinator: Annotated[
+        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
+    ],
     link_builder: Annotated[
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
@@ -182,60 +164,19 @@ async def delete_comment(
         if not check_permission(forum_admin.role, AdminPermissions.DELETE_COMMENT):
             raise HTTPException(403, "Insufficient permissions to delete comment")
 
-    intent_id: Final[str] = uuid4().hex
-    conflict_message: str = "Already deleted comment"
-    async with cache_manager.guard_action(
-        access_token["sid"],
-        comment_id,
-        CommentResult.resource_name,
-        Action.DELETE,
-        conflicting_intent=IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-        intent_conflict_message=conflict_message,
-    ):
-        counter_updates: tuple[CounterUpdate, ...] = (
-            CounterUpdate(
-                counter_group=derive_hashmap_name(
-                    PostResult.resource_name, "total_comments"
-                ),
-                cache_key=derive_cache_key(PostResult.resource_name, post_id),
-                field_name="total_comments",
-                delta=-1,
-            ),
-            CounterUpdate(
-                counter_group=derive_hashmap_name(
-                    UserResult.resource_name, "total_comments"
-                ),
-                cache_key=derive_cache_key(
-                    UserResult.resource_name, access_token["sid"]
-                ),
-                field_name="total_comments",
-                delta=-1,
-            ),
+    async with work_coordinator.external_work_context(comment_repo, inbox_repo):
+        await comment_repo.soft_delete_comment(comment_id)
+        counter_updates: tuple[DatabaseCounterUpdate, ...] = (
+            prepare_entity_existence_update(
+                comment_id, access_token["sid"], EventName.COMMENT_DELETE
+            )
         )
-        intent_updates: tuple[IntentUpdate, ...] = (
-            IntentUpdate(
-                intent_name=create_intent_flag(
-                    CommentResult.resource_name,
-                    Action.DELETE,
-                    str(access_token["sid"]),
-                    str(comment_id),
-                ),
-                intent_flag=IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-                intent_id=intent_id,
-            ),
-        )
-
-        payload: CommentDeletion = CommentDeletion(comment_id=comment_id)
         deletion_event: Event = Event(
             name=EventName.COMMENT_DELETE,
-            payload=payload,
-            side_effects=EventSideEffects(
-                counter_updates=counter_updates,
-                intent_updates=intent_updates,
-            ),
+            payload=CommentDeletion(comment_id=comment_id),
         )
+        await inbox_repo.insert_event(deletion_event, *counter_updates)
 
-        await event_streamer.emit_user_event(StreamName.COMMENTS, deletion_event)
     return JSONResponse({"message": "Comment queued for deletion"}, 202)
 
 
@@ -247,7 +188,10 @@ async def vote_comment(
     vote_model: VoteModel,
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
     comment_repo: Annotated[CommentRepository, Depends(get_comment_repository)],
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
+    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
+    work_coordinator: Annotated[
+        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
+    ],
     link_builder: Annotated[
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
@@ -271,97 +215,48 @@ async def vote_comment(
                 post_id=post_id,
             ),
         )
-    intent: Final[IntentFlag] = (
-        IntentFlag.RESOURCE_CREATION_PENDING_FLAG
-        if vote_model.vote == 1
-        else IntentFlag.RESOURCE_CREATION_PENDING_ALT_FLAG
-    )
+
     delta: int = vote_model.vote
-
-    conflict_message: str = (
-        f"Comment already {'upvoted' if vote_model.vote == 1 else 'downvoted'}"
+    existing_vote: bool | None = await comment_repo.get_vote(
+        post_id, access_token["sid"]
     )
-    async with cache_manager.guard_action(
-        access_token["sid"],
-        comment_id,
-        CommentResult.resource_name,
-        Action.VOTE,
-        conflicting_intent=intent,
-        intent_conflict_message=conflict_message,
-    ) as latest_intent:
-        intent_id: Final[str] = uuid4().hex
-        if not latest_intent:
-            existing_vote: bool | None = await comment_repo.get_vote(
-                post_id, access_token["sid"]
-            )
-            if (existing_vote is True and vote_model.vote == 1) or (
-                existing_vote is False and vote_model.vote == -1
-            ):
-                await cache_manager.set_intent(
-                    intent_id,
-                    str(access_token["sid"]),
-                    str(comment_id),
-                    CommentVote.__tablename__,
-                    Action.VOTE,
-                    intent,
-                )
-                raise EnrichedHTTPException(
-                    409,
-                    conflict_message,
-                    hypermedia=single_link_hypermedia(
-                        link_builder,
-                        "unvote_comment",
-                        "remove-vote",
-                        HTTPMethod.DELETE,
-                        query={"post_id": post_id},
-                        comment_id=comment_id,
-                    ),
-                )
-            if existing_vote:
-                # Transitioning from upvote to downvote, or vice-versa
-                delta *= 2
-
-        counter_updates: tuple[CounterUpdate, ...] = (
-            CounterUpdate(
-                counter_group=derive_hashmap_name(CommentResult.resource_name, "score"),
-                cache_key=comment_cache_key,
-                field_name="score",
-                delta=delta,
-            ),
-            CounterUpdate(
-                counter_group=derive_hashmap_name(UserResult.resource_name, "aura"),
-                cache_key=derive_cache_key(UserResult.resource_name, comment.author_id),
-                field_name="aura",
-                delta=delta,
-            ),
-        )
-        intent_updates: tuple[IntentUpdate, ...] = (
-            IntentUpdate(
-                intent_name=create_intent_flag(
-                    CommentResult.resource_name,
-                    Action.VOTE,
-                    str(access_token["sid"]),
-                    str(comment_id),
+    if existing_vote:
+        if existing_vote == vote_model.vote:
+            raise EnrichedHTTPException(
+                409,
+                f"Comment already {'upvoted' if vote_model.vote == 1 else 'downvoted'}",
+                hypermedia=single_link_hypermedia(
+                    link_builder,
+                    "unvote_comment",
+                    "remove-vote",
+                    HTTPMethod.DELETE,
+                    query={"post_id": post_id},
+                    comment_id=comment_id,
                 ),
-                intent_flag=intent,
-                intent_id=intent_id,
-            ),
+            )
+        # If not same vote, then the current vote is a switch
+        delta *= 2
+
+    async with work_coordinator.external_work_context(inbox_repo, comment_repo):
+        counter_updates: tuple[DatabaseCounterUpdate, ...] = (
+            prepare_vote_counter_update(
+                comment_id, comment.author_id, delta, EventName.COMMENT_VOTE
+            )
         )
         payload: CommentVoteAssosciation = CommentVoteAssosciation(
             user_id=access_token["sid"],
             comment_id=comment_id,
-            vote=True if vote_model.vote else False,
+            vote=vote_model.vote,
         )
-
         vote_event: Event = Event(
             name=EventName.COMMENT_VOTE,
             payload=payload,
-            side_effects=EventSideEffects(
-                counter_updates=counter_updates, intent_updates=intent_updates
-            ),
         )
+        await comment_repo.vote_on_comment(
+            comment_id, access_token["sid"], vote_model.vote
+        )
+        await inbox_repo.insert_event(vote_event, *counter_updates)
 
-        await event_streamer.emit_user_event(StreamName.COMMENTS, vote_event)
     return JSONResponse({"message": "Voted"}, 202)
 
 
@@ -372,7 +267,10 @@ async def unvote_comment(
     access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
     comment_repo: Annotated[CommentRepository, Depends(get_comment_repository)],
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
+    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
+    work_coordinator: Annotated[
+        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
+    ],
     link_builder: Annotated[
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
@@ -380,8 +278,6 @@ async def unvote_comment(
     comment_cache_key: Final[str] = derive_cache_key(
         CommentResult.resource_name, comment_id
     )
-    delta: int = -1  # Initially assume upvote
-
     comment: CommentResult | None = await cache_manager.distributed_get_or_load(
         comment_cache_key, partial(comment_repo.get_comment, comment_id), CommentResult
     )
@@ -398,88 +294,39 @@ async def unvote_comment(
             ),
         )
 
-    conflict_message: str = "No vote casted on this comment"
-    async with cache_manager.guard_action(
-        access_token["sid"],
-        comment_id,
-        CommentResult.resource_name,
-        Action.VOTE,
-        conflicting_intent=IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-        intent_conflict_message=conflict_message,
-    ) as latest_intent:
-        intent_id: Final[str] = uuid4().hex
-        if latest_intent == IntentFlag.RESOURCE_CREATION_PENDING_ALT_FLAG:  # Downvote
-            delta = -1
-        elif not latest_intent:
-            existing_vote: bool | None = await comment_repo.get_vote(
-                post_id, access_token["sid"]
+    existing_vote: bool | None = await comment_repo.get_vote(
+        post_id, access_token["sid"]
+    )
+    if existing_vote is None:
+        raise EnrichedHTTPException(
+            409,
+            "No vote casted on this comment",
+            hypermedia=single_link_hypermedia(
+                link_builder,
+                "vote_comment",
+                "vote",
+                HTTPMethod.POST,
+                query={"post_id": post_id},
+                comment_id=comment_id,
+            ),
+        )
+
+    delta = 1 if existing_vote is False else -1
+    async with work_coordinator.external_work_context(inbox_repo, comment_repo):
+        counter_updates: tuple[DatabaseCounterUpdate, ...] = (
+            prepare_vote_counter_update(
+                comment_id, comment.author_id, delta, EventName.COMMENT_UNVOTE
             )
-            if existing_vote is None:
-                await cache_manager.set_intent(
-                    intent_id,
-                    str(access_token["sid"]),
-                    str(comment_id),
-                    CommentVote.__tablename__,
-                    Action.VOTE,
-                    IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-                )
-                raise EnrichedHTTPException(
-                    409,
-                    conflict_message,
-                    hypermedia=single_link_hypermedia(
-                        link_builder,
-                        "vote_comment",
-                        "vote",
-                        HTTPMethod.POST,
-                        query={"post_id": post_id},
-                        comment_id=comment_id,
-                    ),
-                )
-            if existing_vote is False:  # downvote
-                delta = -1
-
-        counter_updates: tuple[CounterUpdate, ...] = (
-            CounterUpdate(
-                counter_group=derive_hashmap_name(CommentResult.resource_name, "score"),
-                cache_key=comment_cache_key,
-                field_name="score",
-                delta=delta,
-            ),
-            CounterUpdate(
-                counter_group=derive_hashmap_name(UserResult.resource_name, "aura"),
-                cache_key=derive_cache_key(UserResult.resource_name, comment.author_id),
-                field_name="aura",
-                delta=delta,
-            ),
         )
-        intent_updates: tuple[IntentUpdate, ...] = (
-            IntentUpdate(
-                intent_name=create_intent_flag(
-                    CommentResult.resource_name,
-                    Action.UNVOTE,
-                    str(access_token["sid"]),
-                    str(comment_id),
-                ),
-                intent_flag=IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-                intent_id=intent_id,
-            ),
-        )
-
         payload: CommentVoteAssosciation = CommentVoteAssosciation(
-            user_id=access_token["sid"],
-            comment_id=comment_id,
-            vote=delta,  # type: ignore
+            user_id=access_token["sid"], comment_id=comment_id, vote=existing_vote
         )
-
         vote_event: Event = Event(
             name=EventName.COMMENT_UNVOTE,
             payload=payload,
-            side_effects=EventSideEffects(
-                counter_updates=counter_updates, intent_updates=intent_updates
-            ),
         )
+        await inbox_repo.insert_event(vote_event, *counter_updates)
 
-        await event_streamer.emit_user_event(StreamName.COMMENTS, vote_event)
     return JSONResponse({"message": "Removed vote"}, 202)
 
 
@@ -491,7 +338,10 @@ async def report_comment(
     report_model: ReportModel,
     cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
     comment_repo: Annotated[CommentRepository, Depends(get_comment_repository)],
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
+    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
+    work_coordinator: Annotated[
+        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
+    ],
     link_builder: Annotated[
         HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
     ],
@@ -515,71 +365,32 @@ async def report_comment(
             ),
         )
 
-    resource_name: str = NAME_SEPERATOR.join(
-        (CommentResult.resource_name, report_model.tag)
-    )
-
     conflict_message: str = f"Comment already reported for reason: {report_model.tag}"
-    async with cache_manager.guard_action(
-        access_token["sid"],
-        comment_id,
-        resource_name,
-        Action.REPORT,
-        conflicting_intent=IntentFlag.RESOURCE_CREATION_PENDING_FLAG,
-        intent_conflict_message=conflict_message,
-    ) as latest_intent:
-        intent_id: Final[str] = uuid4().hex
-        if not latest_intent and await comment_repo.check_reported(
-            comment_id, access_token["sid"], report_model.tag
-        ):
-            await cache_manager.set_intent(
-                intent_id,
-                str(access_token["sid"]),
-                str(comment_id),
-                resource_name,
-                Action.REPORT,
-                IntentFlag.RESOURCE_CREATION_PENDING_FLAG,
-            )
-            raise HTTPException(409, conflict_message)
+    if await comment_repo.check_reported(
+        comment_id, access_token["sid"], report_model.tag
+    ):
+        raise HTTPException(409, conflict_message)
 
-        counter_updates: tuple[CounterUpdate, ...] = (
-            CounterUpdate(
-                counter_group=derive_hashmap_name(
-                    CommentResult.resource_name, "reports"
-                ),
-                cache_key=comment_cache_key,
-                field_name="reports",
-                delta=1,
-            ),
+    report_time: Final[datetime] = datetime.now(UTC)
+    async with work_coordinator.external_work_context(comment_repo, inbox_repo):
+        counter_updates: tuple[DatabaseCounterUpdate, ...] = (
+            prepare_entity_report_update(comment_id, EventName.COMMENT_REPORT)
         )
-        intent_updates: tuple[IntentUpdate, ...] = (
-            IntentUpdate(
-                intent_name=create_intent_flag(
-                    resource_name,
-                    Action.REPORT,
-                    str(access_token["sid"]),
-                    str(comment_id),
-                ),
-                intent_flag=IntentFlag.RESOURCE_CREATION_PENDING_FLAG,
-                intent_id=intent_id,
-            ),
-        )
-
         payload: CommentReportAssosciation = CommentReportAssosciation(
             comment_id=comment_id,
             user_id=access_token["sid"],
             report_tag=report_model.tag,
             report_description=report_model.description,
-            report_time=datetime.now(UTC),
+            report_time=report_time,
         )
-
-        report_event: Event = Event(
-            name=EventName.POST_UNSAVE,
-            payload=payload,
-            side_effects=EventSideEffects(
-                counter_updates=counter_updates, intent_updates=intent_updates
-            ),
+        event: Event = Event(name=EventName.COMMENT_REPORT, payload=payload)
+        await comment_repo.report_comment(
+            comment_id,
+            access_token["sid"],
+            report_model.tag,
+            report_model.description,
+            report_time,
         )
+        await inbox_repo.insert_event(event, *counter_updates)
 
-        await event_streamer.emit_user_event(StreamName.COMMENTS, report_event)
-    return JSONResponse({"message": "post reported"}, 202)
+    return JSONResponse({"message": "post reported", "report_time": report_time}, 202)
