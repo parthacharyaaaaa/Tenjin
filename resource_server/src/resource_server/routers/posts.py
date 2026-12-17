@@ -1,12 +1,9 @@
-from datetime import UTC, datetime
 from functools import partial
 from http import HTTPMethod
 from typing import Annotated, Final
 
 from auxillary.data_structures.enriched.exceptions import EnrichedHTTPException
-from auxillary.data_structures.enriched.link_builder import HypermediaLinkBuilder
 from auxillary.data_structures.enriched.response import EnrichedJSONResponse
-from auxillary.data_structures.uow import MultiRepositoryWorkCoordinator
 from auxillary.utils import cache_repr, json_repr, to_base64url
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -32,19 +29,22 @@ from resource_server.datastructures.exceptions import (
     ResourceDeletedError,
     UniquenessViolationError,
 )
+from resource_server.depedencies.annotations import (
+    access_token_dependency_injection,
+    cache_manager_dependency_injection,
+    comment_repository_dependency_injection,
+    forum_repository_dependency_injection,
+    hypermedia_link_builder_dependency_injection,
+    inbox_repository_dependency_injection,
+    post_repository_dependency_injection,
+    receipt_time_dependency_injection,
+    work_coordinator_dependency_injection,
+)
 from resource_server.depedencies.local import (
     get_app_config,
-    get_cache_manager,
-    get_comment_repository,
-    get_forum_repository,
-    get_hypermedia_link_builder,
-    get_inbox_repository,
-    get_multirepository_work_coordinator,
-    get_post_repository,
 )
 from resource_server.depedencies.request import (
     cursor_preprocessor,
-    validate_access_token,
 )
 from resource_server.models.admin_permissions import AdminPermissions, check_permission
 from resource_server.models.events.counters import (
@@ -62,21 +62,18 @@ from resource_server.models.requests import (
     ReportModel,
     VoteModel,
 )
-from resource_server.repositories.comment import CommentRepository, CommentResult
+from resource_server.repositories.comment import CommentResult
 from resource_server.repositories.forum import (
     ForumAdminResult,
-    ForumRepository,
     ForumResult,
 )
-from resource_server.repositories.inbox import InboxRepository
-from resource_server.repositories.posts import PostRepository, PostResult
+from resource_server.repositories.posts import PostResult
 from resource_server.subsystems.cache_manager import CacheManager
 from resource_server.utils.hypermedia import (
     paginated_collection_hypermedia,
     post_hypermedia,
     single_link_hypermedia,
 )
-from resource_server.utils.typing import StandardAccessTokenClaims
 from resource_server.utils.validation import validate_duplicate_amendment_contents
 
 POSTS: Final[APIRouter] = APIRouter()
@@ -85,15 +82,13 @@ POSTS: Final[APIRouter] = APIRouter()
 @POSTS.post("/")
 async def create_post(
     post_model: PostCreationModel,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    creation_time: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    access_token: access_token_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    creation_time: receipt_time_dependency_injection,
 ) -> JSONResponse:
     forum_cache_key: Final[str] = derive_cache_key(
         ForumResult.resource_name, post_model.forum_id
@@ -130,11 +125,9 @@ async def create_post(
 @POSTS.get("/{post_id}")
 async def get_post(
     post_id: int,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     post: PostResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(PostResult.resource_name, post_id),
@@ -153,14 +146,12 @@ async def get_post(
 @POSTS.patch("/{post_id}")
 async def edit_post(
     post_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     post_model: PostAmendmentModel,
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     cache_key: Final[str] = derive_cache_key(PostResult.resource_name, post_id)
     post: PostResult | None = await cache_manager.distributed_get_or_load(
@@ -210,15 +201,13 @@ async def edit_post(
 @POSTS.delete("/{post_id}")
 async def delete_post(
     post_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    deletion_time: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    access_token: access_token_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    deletion_time: receipt_time_dependency_injection,
 ) -> JSONResponse:
     post: PostResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(PostResult.resource_name, post_id),
@@ -271,17 +260,13 @@ async def delete_post(
 @POSTS.post("/{post_id}/votes")
 async def vote_post(
     post_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     vote_model: VoteModel,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     post_cache_key: Final[str] = derive_cache_key(PostResult.resource_name, post_id)
     post: PostResult | None = await cache_manager.distributed_get_or_load(
@@ -336,16 +321,12 @@ async def vote_post(
 @POSTS.delete("/{post_id}/votes")
 async def unvote_post(
     post_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    access_token: access_token_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     post_cache_key: Final[str] = derive_cache_key(PostResult.resource_name, post_id)
     post: PostResult | None = await cache_manager.distributed_get_or_load(
@@ -394,16 +375,12 @@ async def unvote_post(
 @POSTS.post("/{post_id}/saves")
 async def save_post(
     post_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    access_token: access_token_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     post_cache_key: Final[str] = derive_cache_key(PostResult.resource_name, post_id)
     post: PostResult | None = await cache_manager.distributed_get_or_load(
@@ -446,16 +423,12 @@ async def save_post(
 @POSTS.delete("/{post_id}/saves")
 async def unsave_post(
     post_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    access_token: access_token_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     post_cache_key: Final[str] = derive_cache_key(PostResult.resource_name, post_id)
     post: PostResult | None = await cache_manager.distributed_get_or_load(
@@ -499,15 +472,13 @@ async def unsave_post(
 @POSTS.post("/{post_id}/reports")
 async def report_post(
     post_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     report_model: ReportModel,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    report_time: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    cache_manager: cache_manager_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    report_time: receipt_time_dependency_injection,
 ) -> JSONResponse:
     post_cache_key: Final[str] = derive_cache_key(PostResult.resource_name, post_id)
 
@@ -556,12 +527,10 @@ async def get_post_comments(
     post_id: int,
     cursor: Annotated[int, Depends(cursor_preprocessor)],
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    comment_repo: Annotated[CommentRepository, Depends(get_comment_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    comment_repo: comment_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     post_cache_key: Final[str] = derive_cache_key(PostResult.resource_name, post_id)
     post: PostResult | None = await cache_manager.distributed_get_or_load(

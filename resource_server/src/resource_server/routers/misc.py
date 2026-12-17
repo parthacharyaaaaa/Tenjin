@@ -1,10 +1,7 @@
 import hashlib
-from datetime import UTC, datetime
-from functools import partial
 from typing import Annotated, Final
 
 from auxillary.data_structures.enriched.hypermedia import HypermediaResponseSequence
-from auxillary.data_structures.enriched.link_builder import HypermediaLinkBuilder
 from auxillary.data_structures.enriched.response import EnrichedJSONResponse
 from fastapi import APIRouter, Depends
 from fastapi.responses import JSONResponse
@@ -12,15 +9,17 @@ from resource_auxillary.datastructures.payloads.standalone import UserTicket
 from resource_auxillary.events import Event
 from resource_auxillary.strings import Action, EventName, StreamName
 
+from resource_server.depedencies.annotations import (
+    cache_manager_dependency_injection,
+    hypermedia_link_builder_dependency_injection,
+    receipt_time_dependency_injection,
+)
 from resource_server.depedencies.local import (
-    get_cache_manager,
     get_event_streamer,
     get_genres,
-    get_hypermedia_link_builder,
 )
 from resource_server.models.database import Genre
 from resource_server.models.requests import UserTicketModel
-from resource_server.subsystems.cache_manager import CacheManager
 from resource_server.subsystems.event_streamer import EventStreamer
 
 MISC: Final[APIRouter] = APIRouter()
@@ -28,9 +27,7 @@ MISC: Final[APIRouter] = APIRouter()
 
 @MISC.get("/genres")
 async def get_anime_genres(
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     genres: list[Genre] = await get_genres()
 
@@ -50,8 +47,8 @@ async def get_anime_genres(
 async def issue_ticket(
     request_model: UserTicketModel,
     event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    time_raised: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    cache_manager: cache_manager_dependency_injection,
+    time_raised: receipt_time_dependency_injection,
 ) -> JSONResponse:
     description_identifier: Final[str] = hashlib.sha1(
         request_model.description.encode("utf-8"), usedforsecurity=False

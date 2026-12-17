@@ -1,13 +1,10 @@
-from datetime import UTC, datetime
 from functools import partial
 from http import HTTPMethod
-from typing import Annotated, Final
+from typing import Final
 from uuid import uuid4
 
 from auxillary.data_structures.enriched.exceptions import EnrichedHTTPException
-from auxillary.data_structures.enriched.link_builder import HypermediaLinkBuilder
-from auxillary.data_structures.uow import MultiRepositoryWorkCoordinator
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from resource_auxillary.cache import (
     derive_cache_key,
@@ -30,16 +27,17 @@ from resource_auxillary.strings import (
 )
 
 from resource_server.datastructures.exceptions import UniquenessViolationError
-from resource_server.depedencies.local import (
-    get_cache_manager,
-    get_comment_repository,
-    get_forum_repository,
-    get_hypermedia_link_builder,
-    get_inbox_repository,
-    get_multirepository_work_coordinator,
-    get_post_repository,
+from resource_server.depedencies.annotations import (
+    access_token_dependency_injection,
+    cache_manager_dependency_injection,
+    comment_repository_dependency_injection,
+    forum_repository_dependency_injection,
+    hypermedia_link_builder_dependency_injection,
+    inbox_repository_dependency_injection,
+    post_repository_dependency_injection,
+    receipt_time_dependency_injection,
+    work_coordinator_dependency_injection,
 )
-from resource_server.depedencies.request import validate_access_token
 from resource_server.models.admin_permissions import AdminPermissions, check_permission
 from resource_server.models.events.counters import (
     prepare_entity_existence_update,
@@ -47,13 +45,10 @@ from resource_server.models.events.counters import (
     prepare_vote_counter_update,
 )
 from resource_server.models.requests import CommentModel, ReportModel, VoteModel
-from resource_server.repositories.comment import CommentRepository, CommentResult
-from resource_server.repositories.forum import ForumAdminResult, ForumRepository
-from resource_server.repositories.inbox import InboxRepository
-from resource_server.repositories.posts import PostRepository, PostResult
-from resource_server.subsystems.cache_manager import CacheManager
+from resource_server.repositories.comment import CommentResult
+from resource_server.repositories.forum import ForumAdminResult
+from resource_server.repositories.posts import PostResult
 from resource_server.utils.hypermedia import single_link_hypermedia
-from resource_server.utils.typing import StandardAccessTokenClaims
 
 COMMENTS: Final[APIRouter] = APIRouter()
 
@@ -61,15 +56,13 @@ COMMENTS: Final[APIRouter] = APIRouter()
 @COMMENTS.post("/")
 async def comment_on_post(
     post_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     comment_model: CommentModel,
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    comment_repo: Annotated[CommentRepository, Depends(get_comment_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
+    post_repo: post_repository_dependency_injection,
+    comment_repo: comment_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
 ) -> JSONResponse:
     post_cache_key: Final[str] = derive_cache_key(PostResult.resource_name, post_id)
 
@@ -111,17 +104,13 @@ async def comment_on_post(
 async def delete_comment(
     post_id: int,
     comment_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    comment_repo: Annotated[CommentRepository, Depends(get_comment_repository)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    access_token: access_token_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    comment_repo: comment_repository_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     comment_cache_key: Final[str] = derive_cache_key(
         CommentResult.resource_name, comment_id
@@ -187,17 +176,13 @@ async def delete_comment(
 async def vote_comment(
     post_id: int,
     comment_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     vote_model: VoteModel,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    comment_repo: Annotated[CommentRepository, Depends(get_comment_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    comment_repo: comment_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     comment_cache_key: Final[str] = derive_cache_key(
         CommentResult.resource_name, comment_id
@@ -270,16 +255,12 @@ async def vote_comment(
 async def unvote_comment(
     post_id: int,
     comment_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    comment_repo: Annotated[CommentRepository, Depends(get_comment_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    access_token: access_token_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    comment_repo: comment_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     comment_cache_key: Final[str] = derive_cache_key(
         CommentResult.resource_name, comment_id
@@ -345,18 +326,14 @@ async def unvote_comment(
 async def report_comment(
     post_id: int,
     comment_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     report_model: ReportModel,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    comment_repo: Annotated[CommentRepository, Depends(get_comment_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
-    report_time: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    cache_manager: cache_manager_dependency_injection,
+    comment_repo: comment_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
+    report_time: receipt_time_dependency_injection,
 ) -> JSONResponse:
     comment_cache_key: Final[str] = derive_cache_key(
         CommentResult.resource_name, comment_id

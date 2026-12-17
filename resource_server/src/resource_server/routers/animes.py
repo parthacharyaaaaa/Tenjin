@@ -1,12 +1,9 @@
-from datetime import UTC, datetime
 from functools import partial
 from http import HTTPMethod
 from typing import Annotated, Final
 
 from auxillary.data_structures.enriched.exceptions import EnrichedHTTPException
-from auxillary.data_structures.enriched.link_builder import HypermediaLinkBuilder
 from auxillary.data_structures.enriched.response import EnrichedJSONResponse
-from auxillary.data_structures.uow import MultiRepositoryWorkCoordinator
 from auxillary.utils import (
     json_repr,
     to_base64url,
@@ -30,20 +27,25 @@ from resource_server.datastructures.exceptions import (
     ResourceDeletedError,
     UniquenessViolationError,
 )
+from resource_server.depedencies.annotations import (
+    access_token_dependency_injection,
+    anime_repository_dependency_injection,
+    cache_manager_dependency_injection,
+    forum_repository_dependency_injection,
+    hypermedia_link_builder_dependency_injection,
+    inbox_repository_dependency_injection,
+    receipt_time_dependency_injection,
+    work_coordinator_dependency_injection,
+)
 from resource_server.depedencies.local import (
     get_anime_repository,
     get_app_config,
     get_cache_manager,
-    get_forum_repository,
-    get_hypermedia_link_builder,
-    get_inbox_repository,
-    get_multirepository_work_coordinator,
 )
 from resource_server.depedencies.request import (
     anime_genres_preprocessor,
     cursor_preprocessor,
     search_param_preprocessor,
-    validate_access_token,
 )
 from resource_server.models.database import (
     Anime,
@@ -54,15 +56,13 @@ from resource_server.models.events.counters import (
     prepare_anime_subscription_counter_update,
 )
 from resource_server.repositories.anime import AnimeRepository, AnimeResult
-from resource_server.repositories.forum import ForumRepository, ForumResult
-from resource_server.repositories.inbox import InboxRepository
+from resource_server.repositories.forum import ForumResult
 from resource_server.subsystems.cache_manager import CacheManager
 from resource_server.utils.hypermedia import (
     anime_hypermedia,
     paginated_collection_hypermedia,
     single_link_hypermedia,
 )
-from resource_server.utils.typing import StandardAccessTokenClaims
 
 ANIMES: Final[APIRouter] = APIRouter()
 
@@ -70,9 +70,9 @@ ANIMES: Final[APIRouter] = APIRouter()
 @ANIMES.get("/{anime_id}")
 async def get_anime(
     anime_id: int,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    anime_repo: Annotated[AnimeRepository, Depends(get_anime_repository)],
-    builder: Annotated[HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)],
+    cache_manager: cache_manager_dependency_injection,
+    anime_repo: anime_repository_dependency_injection,
+    builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     anime: AnimeResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Anime.__tablename__, anime_id),
@@ -98,15 +98,13 @@ async def get_anime(
 @ANIMES.post("/{anime_id}/subscriptions")
 async def sub_anime(
     anime_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
-    anime_repo: Annotated[AnimeRepository, Depends(get_anime_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    builder: Annotated[HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)],
-    time_subscribed: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    access_token: access_token_dependency_injection,
+    anime_repo: anime_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    builder: hypermedia_link_builder_dependency_injection,
+    time_subscribed: receipt_time_dependency_injection,
 ) -> JSONResponse:
     cache_key: Final[str] = derive_cache_key(AnimeResult.resource_name, anime_id)
     anime: AnimeResult | None = await cache_manager.distributed_get_or_load(
@@ -171,15 +169,13 @@ async def sub_anime(
 @ANIMES.delete("/{anime_id}/subscriptions")
 async def unsub_anime(
     anime_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
-    anime_repo: Annotated[AnimeRepository, Depends(get_anime_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    builder: Annotated[HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)],
-    time_unsubscribed: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    access_token: access_token_dependency_injection,
+    anime_repo: anime_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    builder: hypermedia_link_builder_dependency_injection,
+    time_unsubscribed: receipt_time_dependency_injection,
 ) -> JSONResponse:
     cache_key: Final[str] = derive_cache_key(Anime.__tablename__, anime_id)
     anime: AnimeResult | None = await cache_manager.distributed_get_or_load(
@@ -231,9 +227,9 @@ async def get_animes(
     genres: Annotated[list[Genre], Depends(anime_genres_preprocessor)],
     search_param: Annotated[str | None, Depends(search_param_preprocessor)],
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    anime_repo: Annotated[AnimeRepository, Depends(get_anime_repository)],
-    builder: Annotated[HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)],
+    cache_manager: cache_manager_dependency_injection,
+    anime_repo: anime_repository_dependency_injection,
+    builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     pagination_cache_key: str = await cache_manager.derive_pagination_key(
         Anime.__tablename__,
@@ -273,7 +269,7 @@ async def get_anime_links(
     anime_id: int,
     cache_manager: Annotated[CacheManager, get_cache_manager],
     anime_repo: Annotated[AnimeRepository, get_anime_repository],
-    builder: Annotated[HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)],
+    builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     anime: AnimeResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Anime.__tablename__, anime_id),
@@ -300,10 +296,10 @@ async def get_anime_forums(
     cursor: Annotated[int, Depends(cursor_preprocessor)],
     search_param: Annotated[str | None, Depends(search_param_preprocessor)],
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    anime_repo: Annotated[AnimeRepository, Depends(get_anime_repository)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    builder: Annotated[HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)],
+    cache_manager: cache_manager_dependency_injection,
+    anime_repo: anime_repository_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     anime: AnimeResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Anime.__tablename__, anime_id),

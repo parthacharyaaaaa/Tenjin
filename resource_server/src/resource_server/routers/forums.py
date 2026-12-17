@@ -1,12 +1,10 @@
-from datetime import UTC, datetime
+from datetime import datetime
 from functools import partial
 from http import HTTPMethod
 from typing import Annotated, Final
 
 from auxillary.data_structures.enriched.exceptions import EnrichedHTTPException
-from auxillary.data_structures.enriched.link_builder import HypermediaLinkBuilder
 from auxillary.data_structures.enriched.response import EnrichedJSONResponse
-from auxillary.data_structures.uow import MultiRepositoryWorkCoordinator
 from auxillary.utils import cache_repr, json_repr, to_base64url
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -33,22 +31,25 @@ from resource_server.datastructures.exceptions import (
     UniquenessViolationError,
 )
 from resource_server.datastructures.requests import SortOption, TimeFrameOption
+from resource_server.depedencies.annotations import (
+    access_token_dependency_injection,
+    anime_repository_dependency_injection,
+    cache_manager_dependency_injection,
+    forum_repository_dependency_injection,
+    hypermedia_link_builder_dependency_injection,
+    inbox_repository_dependency_injection,
+    post_repository_dependency_injection,
+    receipt_time_dependency_injection,
+    user_repository_dependency_injection,
+    work_coordinator_dependency_injection,
+)
 from resource_server.depedencies.local import (
-    get_anime_repository,
     get_app_config,
-    get_cache_manager,
-    get_forum_repository,
-    get_hypermedia_link_builder,
-    get_inbox_repository,
-    get_multirepository_work_coordinator,
-    get_post_repository,
-    get_user_repository,
 )
 from resource_server.depedencies.request import (
     cursor_preprocessor,
     preprocess_sort_option,
     preprocess_timeframe,
-    validate_access_token,
 )
 from resource_server.models.admin_permissions import AdminPermissions, check_permission
 from resource_server.models.database import Anime, Forum, ForumAdmin, Post
@@ -65,22 +66,19 @@ from resource_server.models.requests import (
     ForumUpdationModel,
     GenericAdminModel,
 )
-from resource_server.repositories.anime import AnimeRepository, AnimeResult
+from resource_server.repositories.anime import AnimeResult
 from resource_server.repositories.forum import (
     ForumAdminResult,
-    ForumRepository,
     ForumResult,
 )
-from resource_server.repositories.inbox import InboxRepository
-from resource_server.repositories.posts import PostRepository, PostResult
-from resource_server.repositories.user import UserRepository, UserResult
+from resource_server.repositories.posts import PostResult
+from resource_server.repositories.user import UserResult
 from resource_server.subsystems.cache_manager import CacheManager
 from resource_server.utils.hypermedia import (
     forum_hypermedia,
     paginated_collection_hypermedia,
     single_link_hypermedia,
 )
-from resource_server.utils.typing import StandardAccessTokenClaims
 
 FORUMS: Final[APIRouter] = APIRouter()
 
@@ -88,11 +86,9 @@ FORUMS: Final[APIRouter] = APIRouter()
 @FORUMS.get("/{forum_id}")
 async def get_forum(
     forum_id: int,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Forum.__tablename__, forum_id),
@@ -118,12 +114,10 @@ async def get_forum_posts(
         tuple[TimeFrameOption, datetime], Depends(preprocess_timeframe)
     ],
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Forum.__tablename__, forum_id),
@@ -177,14 +171,12 @@ async def get_forum_posts(
 
 @FORUMS.post("/")
 async def create_forum(
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     forum_model: ForumCreationModel,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    anime_repo: Annotated[AnimeRepository, Depends(get_anime_repository)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    anime_repo: anime_repository_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     anime: AnimeResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Anime.__tablename__, forum_model.parent_anime_id),
@@ -241,15 +233,13 @@ async def create_forum(
 
 @FORUMS.delete("/{forum_id}")
 async def delete_forum(
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     forum_id: int,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    deletion_time: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    cache_manager: cache_manager_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    deletion_time: receipt_time_dependency_injection,
 ) -> JSONResponse:
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Forum.__tablename__, forum_id),
@@ -295,12 +285,12 @@ async def delete_forum(
 @FORUMS.post("/{forum_id}/admins")
 async def add_admin(
     forum_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     admin_model: AdminAddModel,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repository)],
-    time_added: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    cache_manager: cache_manager_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    user_repo: user_repository_dependency_injection,
+    time_added: receipt_time_dependency_injection,
 ) -> JSONResponse:
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Forum.__tablename__, forum_id),
@@ -370,11 +360,11 @@ async def add_admin(
 @FORUMS.delete("/{forum_id}/admins")
 async def remove_admin(
     forum_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     admin_model: GenericAdminModel,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    time_removed: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    cache_manager: cache_manager_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    time_removed: receipt_time_dependency_injection,
 ) -> JSONResponse:
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Forum.__tablename__, forum_id),
@@ -435,10 +425,10 @@ async def remove_admin(
 @FORUMS.patch("/{forum_id}/admins")
 async def edit_admin_permissions(
     forum_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     admin_model: AdminAddModel,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
+    cache_manager: cache_manager_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
 ) -> JSONResponse:
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Forum.__tablename__, forum_id),
@@ -504,12 +494,10 @@ async def edit_admin_permissions(
 async def get_forum_admins(
     forum_id: int,
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
-    subscription_time: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    cache_manager: cache_manager_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
+    subscription_time: receipt_time_dependency_injection,
 ) -> EnrichedJSONResponse:
     pagination_cache_key: str = await cache_manager.derive_pagination_key(
         NAME_SEPERATOR.join((ForumAdmin.__tablename__, str(forum_id)))
@@ -542,17 +530,13 @@ async def get_forum_admins(
 @FORUMS.post("/{forum_id}/subscriptions")
 async def subscribe_forum(
     forum_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
-    time_subscribed: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    access_token: access_token_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
+    time_subscribed: receipt_time_dependency_injection,
 ) -> JSONResponse:
     cache_key: Final[str] = derive_cache_key(Forum.__tablename__, forum_id)
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
@@ -624,17 +608,13 @@ async def subscribe_forum(
 @FORUMS.delete("/{forum_id}/subscriptions")
 async def unsubscribe_forum(
     forum_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    inbox_repo: Annotated[InboxRepository, Depends(get_inbox_repository)],
-    work_coordinator: Annotated[
-        MultiRepositoryWorkCoordinator, Depends(get_multirepository_work_coordinator)
-    ],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
-    time_unsubscribed: Annotated[datetime, Depends(partial(datetime.now, UTC))],
+    access_token: access_token_dependency_injection,
+    cache_manager: cache_manager_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
+    time_unsubscribed: receipt_time_dependency_injection,
 ) -> JSONResponse:
     cache_key: Final[str] = derive_cache_key(ForumResult.resource_name, forum_id)
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
@@ -698,13 +678,11 @@ async def unsubscribe_forum(
 @FORUMS.patch("/{forum_id}")
 async def edit_forum(
     forum_id: int,
-    access_token: Annotated[StandardAccessTokenClaims, Depends(validate_access_token)],
+    access_token: access_token_dependency_injection,
     forum_model: ForumUpdationModel,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     forum: ForumResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(Forum.__tablename__, forum_id),

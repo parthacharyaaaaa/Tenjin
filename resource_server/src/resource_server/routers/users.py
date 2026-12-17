@@ -4,7 +4,6 @@ from http import HTTPMethod
 from typing import Annotated, Final
 
 from auxillary.data_structures.enriched.exceptions import EnrichedHTTPException
-from auxillary.data_structures.enriched.link_builder import HypermediaLinkBuilder
 from auxillary.data_structures.enriched.response import EnrichedJSONResponse
 from auxillary.security.hashing import bcrypt_check_password, bcrypt_hash_password
 from auxillary.utils import json_repr, to_base64url
@@ -17,27 +16,30 @@ from resource_auxillary.datastructures.payloads.emails import (
     UserDeletionEmail,
     UserEmailPayload,
     UserRecoveryEmailPayload,
-    UserRegistrationEmail,
 )
 from resource_auxillary.datastructures.payloads.standalone import UserCleanup
 from resource_auxillary.events import (
     Event,
-    EventSideEffects,
 )
 from resource_auxillary.strings import Action, EventName, IntentFlag, StreamName
 
 from resource_server.config.app_config import AppConfig
 from resource_server.config.database_constants import UserConstants
 from resource_server.datastructures.requests import SortOption
+from resource_server.depedencies.annotations import (
+    anime_repository_dependency_injection,
+    cache_manager_dependency_injection,
+    forum_repository_dependency_injection,
+    hypermedia_link_builder_dependency_injection,
+    inbox_repository_dependency_injection,
+    post_repository_dependency_injection,
+    receipt_time_dependency_injection,
+    user_repository_dependency_injection,
+    work_coordinator_dependency_injection,
+)
 from resource_server.depedencies.local import (
-    get_anime_repository,
     get_app_config,
-    get_cache_manager,
     get_event_streamer,
-    get_forum_repository,
-    get_hypermedia_link_builder,
-    get_post_repository,
-    get_user_repository,
 )
 from resource_server.depedencies.request import (
     cursor_preprocessor,
@@ -49,11 +51,10 @@ from resource_server.models.requests import (
     UserLoginModel,
     UserPasswordModel,
 )
-from resource_server.repositories.anime import AnimeRepository, AnimeResult
-from resource_server.repositories.forum import ForumRepository, ForumResult
-from resource_server.repositories.posts import PostRepository, PostResult
+from resource_server.repositories.anime import AnimeResult
+from resource_server.repositories.forum import ForumResult
+from resource_server.repositories.posts import PostResult
 from resource_server.repositories.user import (
-    UserRepository,
     UserResult,
 )
 from resource_server.subsystems.cache_manager import CacheManager
@@ -72,13 +73,13 @@ USERS: Final[APIRouter] = APIRouter()
 async def register(
     user_model: UserCreationModel,
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repository)],
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    user_repo: user_repository_dependency_injection,
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
     request: Request,
+    time_joined: receipt_time_dependency_injection,
 ) -> EnrichedJSONResponse:
     # TODO: Add bloom filter
 
@@ -113,29 +114,30 @@ async def register(
 
     # All checks passed, user creation good to go
     pw_hash = bcrypt_hash_password(user_model.password)
-    user: UserResult = await user_repo.add_user(
-        user_model.username, user_model.email, pw_hash
-    )
-    await cache_manager.hset_with_ttl(
-        derive_cache_key(UserResult.resource_name, user.id_),
-        json_repr(user),
-        app_config.CACHE.TTL_WEAK,
-    )
 
-    registration_email_event: Final[Event] = Event(
-        name=EventName.USER_PASSWORD_RECOVERY_EMAIL,
-        payload=UserEmailPayload(
-            recipient=user.email,
-            sender="noreply@tenjin.org",
-            body_kwargs=UserRegistrationEmail(  # pyrefly: ignore[bad-argument-type]
-                username=user.username,
-                profile_url=str(request.url_for("get_user", username=user.username)),
-            ),
-        ),
-    )
-    await event_streamer.emit_user_event(
-        StreamName.USER_EMAILS, registration_email_event
-    )
+    async with work_coordinator.external_work_context(user_repo, inbox_repo):
+        user: UserResult = await user_repo.add_user(
+            user_model.username, user_model.email, pw_hash
+        )
+        await cache_manager.hset_with_ttl(
+            derive_cache_key(UserResult.resource_name, user.id_),
+            json_repr(user),
+            app_config.CACHE.TTL_WEAK,
+        )
+
+        # registration_email_event: Final[Event] = Event(
+        #     name=EventName.USER_PASSWORD_RECOVERY_EMAIL,
+        #     payload=UserEmailPayload(
+        #         recipient=user.email,
+        #         sender="noreply@tenjin.org",
+        #         body_kwargs=UserRegistrationEmail(  # pyrefly: ignore[bad-argument-type]
+        #             username=user.username,
+        #             profile_url=str(
+        #                 request.url_for("get_user", username=user.username)
+        #             ),
+        #         ),
+        #     ),
+        # )
 
     return EnrichedJSONResponse(
         {"message": "account created", "user": json_repr(user)},
@@ -149,12 +151,10 @@ async def register(
 async def delete_user(
     username: str,
     deletion_model: UserPasswordModel,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repository)],
+    cache_manager: cache_manager_dependency_injection,
+    user_repo: user_repository_dependency_injection,
     event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     user_cache_key: Final[str] = derive_cache_key(UserResult.resource_name, username)
     user: UserResult | None = await cache_manager.distributed_get_or_load(
@@ -196,7 +196,6 @@ async def delete_user(
     deletion_event: Event = Event(
         name=EventName.USER_CLEANUP,
         payload=payload,
-        side_effects=EventSideEffects(),
     )
 
     deletion_email_event: Final[Event] = Event(
@@ -228,11 +227,9 @@ async def delete_user(
 async def recover_password(
     user_model: GenericUserIdentificationModel,
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repository)],
+    user_repo: user_repository_dependency_injection,
     event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     email_identity: bool = "@" in user_model.identity
     fetch_method = (
@@ -289,11 +286,9 @@ async def update_password(
     ],
     password_model: UserLoginModel,
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    user_repo: user_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> JSONResponse:
     user, (url, expiry) = await user_repo.get_user_password_recovery_token(user_id)
     if not user:
@@ -356,11 +351,9 @@ async def update_password(
 @USERS.get("/{username}")
 async def get_user(
     username: str,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    user_repo: user_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     user_cache_key: Final[str] = derive_cache_key(UserResult.resource_name, username)
     user: UserResult | None = await cache_manager.distributed_get_or_load(
@@ -381,12 +374,10 @@ async def get_user_posts(
     cursor: Annotated[int, Depends(cursor_preprocessor)],
     sort_option: Annotated[SortOption, Depends(preprocess_sort_option)],
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repository)],
-    post_repo: Annotated[PostRepository, Depends(get_post_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    user_repo: user_repository_dependency_injection,
+    post_repo: post_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     user: UserResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(UserResult.resource_name, username),
@@ -437,12 +428,10 @@ async def get_user_forums(
     cursor: Annotated[int, Depends(cursor_preprocessor)],
     sort_option: Annotated[SortOption, Depends(preprocess_sort_option)],
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repository)],
-    forum_repo: Annotated[ForumRepository, Depends(get_forum_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    user_repo: user_repository_dependency_injection,
+    forum_repo: forum_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     user: UserResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(UserResult.resource_name, username),
@@ -493,12 +482,10 @@ async def get_user_animes(
     cursor: Annotated[int, Depends(cursor_preprocessor)],
     sort_option: Annotated[SortOption, Depends(preprocess_sort_option)],
     app_config: Annotated[AppConfig, Depends(get_app_config)],
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repository)],
-    anime_repo: Annotated[AnimeRepository, Depends(get_anime_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    user_repo: user_repository_dependency_injection,
+    anime_repo: anime_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     user: UserResult | None = await cache_manager.distributed_get_or_load(
         derive_cache_key(UserResult.resource_name, username),
@@ -546,11 +533,9 @@ async def get_user_animes(
 @USERS.post("/login")
 async def login(
     user_model: UserLoginModel,
-    cache_manager: Annotated[CacheManager, Depends(get_cache_manager)],
-    user_repo: Annotated[UserRepository, Depends(get_user_repository)],
-    link_builder: Annotated[
-        HypermediaLinkBuilder, Depends(get_hypermedia_link_builder)
-    ],
+    cache_manager: cache_manager_dependency_injection,
+    user_repo: user_repository_dependency_injection,
+    link_builder: hypermedia_link_builder_dependency_injection,
 ) -> EnrichedJSONResponse:
     email_identity: bool = "@" in user_model.identity
 

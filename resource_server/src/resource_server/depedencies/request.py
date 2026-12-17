@@ -1,32 +1,32 @@
 from datetime import UTC, datetime
-from typing import Annotated, Final
+from typing import Final
 
 import jwt
 from auxillary.data_structures.enriched.exceptions import EnrichedHTTPException
 from auxillary.utils import from_base64url
-from fastapi import Depends, Query, Request
+from fastapi import Query, Request
 from jwt.exceptions import ExpiredSignatureError, PyJWTError
 
-from resource_server.config.app_config import AppConfig
 from resource_server.datastructures.requests import (
     TIMEFRAMES,
     SortOption,
     TimeFrameOption,
 )
+from resource_server.depedencies.annotations import (
+    app_config_dependency_injection,
+    key_manager_dependency_injection,
+)
 from resource_server.depedencies.local import (
-    get_app_config,
     get_genres,
-    get_key_manager,
 )
 from resource_server.models.database import Genre
-from resource_server.subsystems.key_manager import KeyManager
 from resource_server.utils.typing import StandardAccessTokenClaims
 
 
 async def validate_access_token(
     request: Request,
-    app_config: Annotated[AppConfig, Depends(get_app_config)],
-    key_manager: Annotated[KeyManager, Depends(get_key_manager)],
+    app_config: app_config_dependency_injection,
+    key_manager: key_manager_dependency_injection,
 ) -> StandardAccessTokenClaims:
     """
     Protect an endpoint by validating an access token through cookies
