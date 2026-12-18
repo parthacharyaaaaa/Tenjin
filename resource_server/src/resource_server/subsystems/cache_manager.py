@@ -1,6 +1,5 @@
 import asyncio
 import time
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from random import randint
@@ -24,14 +23,11 @@ from auxillary.singleton import SingletonMetaclass
 from auxillary.typing_utils import SupportsCache
 from auxillary.utils import cache_repr
 from redis.asyncio.client import Pipeline, Redis
-from resource_auxillary.cache import create_intent_flag
-from resource_auxillary.strings import NAME_SEPERATOR, Action, IntentFlag
+from resource_auxillary.strings import NAME_SEPERATOR
 
 from resource_server.config.sub_config import CacheConfig
 from resource_server.datastructures.exceptions import (
     CacheCoherenceError,
-    ConflictingIntentError,
-    DuplicateRequestError,
 )
 from resource_server.repositories.result_protocol import AbstractDTO
 
@@ -49,14 +45,6 @@ class CacheManager(metaclass=SingletonMetaclass):
     redis_client: Redis
     cache_config: CacheConfig
     lock_factory: RedisInstanceLockFactory
-
-    allowed_intents: ClassVar[frozenset[str]] = frozenset(
-        [
-            IntentFlag.RESOURCE_DELETION_PENDING_FLAG,
-            IntentFlag.RESOURCE_CREATION_PENDING_ALT_FLAG,
-            IntentFlag.RESOURCE_CREATION_PENDING_FLAG,
-        ]
-    )
 
     PAGINATION_SUB_KEY_SEPERATOR: ClassVar[LiteralString] = "-"
     CURSOR_UNDERIVABLE_SENTINEL: ClassVar[LiteralString] = "X"
@@ -339,96 +327,6 @@ class CacheManager(metaclass=SingletonMetaclass):
                     return return_dto.construct_from_cache(orjson.loads(cache_entry))
 
         raise CacheCoherenceError(f"Failed to fetch {key}")
-
-    async def fetch_indicators(
-        self,
-        user_identifier: str,
-        resource_identifier: str,
-        resource_name: str,
-        action: Action,
-    ) -> tuple[str | None, IntentFlag | None]:
-        """
-        Returns:
-            (tuple[str | None, tuple[IntentFlag, str] | None]):
-            Active lock for operation, if found.
-            Active intent, if found
-
-        """
-        intent: str = create_intent_flag(
-            resource_name, action, user_identifier, resource_identifier
-        )
-        lock_name: str = self.derive_lock_key(
-            resource_name, action.value, user_identifier, resource_identifier
-        )
-
-        async with self.redis_client.pipeline() as pipe:
-            pipe.get(lock_name)
-            pipe.get(intent)
-            lock, intent = await pipe.execute()
-        intent_value, *_ = intent.split(NAME_SEPERATOR)
-        return lock, IntentFlag(intent_value) if intent_value else None
-
-    @asynccontextmanager
-    async def guard_action(
-        self,
-        user_identifier: str | int,
-        resource_identifier: str | int,
-        resource_name: str,
-        action: Action,
-        *,
-        lock_conflict_message: str | None = None,
-        conflicting_intent: IntentFlag | None = None,
-        intent_conflict_message: str | None = None,
-    ):
-        user_identifier = str(user_identifier)
-        resource_identifier = str(resource_identifier)
-        intent: str = create_intent_flag(
-            resource_name, action, user_identifier, resource_identifier
-        )
-        lock_name: str = self.derive_lock_key(
-            resource_name, action.value, user_identifier, resource_identifier
-        )
-        async with await self.lock_factory.lock(
-            lock_name,
-            "__lock__",
-            int(self.cache_config.TTL_FETCH_LOCK.total_seconds() * 1000),
-            ttl_in_ms=True,
-        ) as lock_context:
-            if not lock_context.valid:
-                raise DuplicateRequestError(
-                    lock_conflict_message or "Detected duplicate request"
-                )
-            _intent = await self.redis_client.get(intent)
-        if not _intent:
-            yield None
-        else:
-            intent_value: str = _intent.split(NAME_SEPERATOR)[0]
-
-            if conflicting_intent == intent_value:
-                raise ConflictingIntentError(
-                    intent_conflict_message or "Operation already performed"
-                )
-            yield intent_value
-
-    async def set_intent(
-        self,
-        intent_id: str,
-        user_identifier: str,
-        resource_identifier: str,
-        resource_name: str,
-        action: Action,
-        intent_flag: IntentFlag,
-        *,
-        ttl: int | None = None,
-    ):
-        intent: str = create_intent_flag(
-            resource_name, action, user_identifier, resource_identifier
-        )
-        await self.redis_client.set(
-            intent,
-            NAME_SEPERATOR.join((intent_flag, intent_id)),
-            ex=ttl or int(self.cache_config.TTL_STRONGEST.total_seconds()),
-        )
 
     async def _fetch_paginated_resources(
         self,

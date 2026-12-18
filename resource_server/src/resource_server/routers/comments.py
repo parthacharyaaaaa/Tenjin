@@ -1,7 +1,6 @@
 from functools import partial
 from http import HTTPMethod
 from typing import Final
-from uuid import uuid4
 
 from auxillary.data_structures.enriched.exceptions import EnrichedHTTPException
 from fastapi import APIRouter, HTTPException
@@ -22,7 +21,6 @@ from resource_auxillary.events import (
 )
 from resource_auxillary.strings import (
     NAME_SEPERATOR,
-    Action,
     EventName,
 )
 
@@ -73,18 +71,6 @@ async def comment_on_post(
         raise HTTPException(404, f"No post with id {post_id} found")
     if post.closed:
         raise HTTPException(409, "Post closed")
-
-    intent_id: Final[str] = comment_model.client_tag or uuid4().hex
-
-    lock, latest_intent = await cache_manager.fetch_indicators(
-        str(access_token["sid"]),
-        intent_id,
-        CommentResult.resource_name,
-        Action.CREATE,
-    )
-
-    if lock or latest_intent:
-        raise HTTPException(409, "Identical request being processed")
 
     async with work_coordinator.external_work_context(comment_repo, inbox_repo):
         comment_id: Final[int] = await comment_repo.create_comment(
