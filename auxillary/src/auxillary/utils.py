@@ -2,6 +2,7 @@
 
 import base64
 import traceback
+from datetime import UTC, datetime, timezone
 from typing import Any, Final, Protocol
 
 from fastapi import Request, Response
@@ -76,3 +77,11 @@ def json_repr(arg: SupportsJSON) -> dict[str, Any]:
 
 def cache_repr(arg: SupportsCache) -> dict[FieldT, EncodableT]:
     return arg.__cache_repr__()
+
+
+def normalize_optional_datetime(d: datetime | None, *, tz: timezone = UTC) -> datetime:
+    if d and d.tzinfo != tz:
+        d = d.astimezone(tz)
+    else:
+        d = datetime.now(tz)
+    return d

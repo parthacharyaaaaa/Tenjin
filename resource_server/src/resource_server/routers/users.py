@@ -13,9 +13,9 @@ from resource_auxillary.cache import (
     derive_cache_key,
 )
 from resource_auxillary.datastructures.payloads.emails import (
-    UserDeletionEmail,
-    UserEmailPayload,
+    UserDeletionEmailPayload,
     UserRecoveryEmailPayload,
+    UserRegistrationEmailPayload,
 )
 from resource_auxillary.datastructures.payloads.standalone import UserCleanup
 from resource_auxillary.events import (
@@ -78,6 +78,7 @@ async def register(
     inbox_repo: inbox_repository_dependency_injection,
     work_coordinator: work_coordinator_dependency_injection,
     link_builder: hypermedia_link_builder_dependency_injection,
+    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
     request: Request,
     time_joined: receipt_time_dependency_injection,
 ) -> EnrichedJSONResponse:
@@ -125,19 +126,18 @@ async def register(
             app_config.CACHE.TTL_WEAK,
         )
 
-        # registration_email_event: Final[Event] = Event(
-        #     name=EventName.USER_PASSWORD_RECOVERY_EMAIL,
-        #     payload=UserEmailPayload(
-        #         recipient=user.email,
-        #         sender="noreply@tenjin.org",
-        #         body_kwargs=UserRegistrationEmail(  # pyrefly: ignore[bad-argument-type]
-        #             username=user.username,
-        #             profile_url=str(
-        #                 request.url_for("get_user", username=user.username)
-        #             ),
-        #         ),
-        #     ),
-        # )
+        registration_email_event: Final[Event] = Event(
+            name=EventName.USER_PASSWORD_RECOVERY_EMAIL,
+            payload=UserRegistrationEmailPayload(
+                recipient=user.email,
+                sender="noreply@tenjin.org",
+                username=user.username,
+                profile_url=str(request.url_for("get_user", username=user.username)),
+            ).model_dump(),
+        )
+        await event_streamer.emit_user_event(
+            StreamName.USER_EMAILS, registration_email_event
+        )
 
     return EnrichedJSONResponse(
         {"message": "account created", "user": json_repr(user)},
@@ -200,14 +200,12 @@ async def delete_user(
 
     deletion_email_event: Final[Event] = Event(
         name=EventName.USER_PASSWORD_RECOVERY_EMAIL,
-        payload=UserEmailPayload(
+        payload=UserDeletionEmailPayload(
             recipient=user.email,
             sender="noreply@tenjin.org",
-            body_kwargs=UserDeletionEmail(  # pyrefly: ignore[bad-argument-type]
-                username=user.username,
-                time_of_request=deletion_time,
-            ),
-        ),
+            username=user.username,
+            time_of_request=deletion_time,
+        ).model_dump(),
     )
     await event_streamer.emit_user_events(
         {StreamName.USERS: deletion_event, StreamName.USER_EMAILS: deletion_email_event}
@@ -257,15 +255,13 @@ async def recover_password(
 
     recovery_email: Final[Event] = Event(
         name=EventName.USER_PASSWORD_RECOVERY_EMAIL,
-        payload=UserEmailPayload(
+        payload=UserRecoveryEmailPayload(
             recipient=user.email,
             sender="noreply@tenjin.org",
-            body_kwargs=UserRecoveryEmailPayload(  # pyrefly: ignore[bad-argument-type]
-                username=user.username,
-                time_of_request=time_of_request,
-                url_token=url_token,
-            ),
-        ),
+            username=user.username,
+            time_of_request=time_of_request,
+            url_token=url_token,
+        ).model_dump(),
     )
     await event_streamer.emit_user_event(
         StreamName.USER_EMAILS,
