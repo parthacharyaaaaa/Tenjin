@@ -1,26 +1,20 @@
-import hashlib
-from typing import Annotated, Final
+from typing import Final
 
 from auxillary.data_structures.enriched.hypermedia import HypermediaResponseSequence
 from auxillary.data_structures.enriched.response import EnrichedJSONResponse
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter
 from fastapi.responses import JSONResponse
-from resource_auxillary.datastructures.payloads.standalone import UserTicket
-from resource_auxillary.events import Event
-from resource_auxillary.strings import Action, EventName, StreamName
 
 from resource_server.depedencies.annotations import (
-    cache_manager_dependency_injection,
     hypermedia_link_builder_dependency_injection,
     receipt_time_dependency_injection,
+    user_repository_dependency_injection,
 )
 from resource_server.depedencies.local import (
-    get_event_streamer,
     get_genres,
 )
 from resource_server.models.database import Genre
 from resource_server.models.requests import UserTicketModel
-from resource_server.subsystems.event_streamer import EventStreamer
 
 MISC: Final[APIRouter] = APIRouter()
 
@@ -46,33 +40,28 @@ async def get_anime_genres(
 @MISC.post("/tickets")
 async def issue_ticket(
     request_model: UserTicketModel,
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
-    cache_manager: cache_manager_dependency_injection,
     time_raised: receipt_time_dependency_injection,
+    user_repo: user_repository_dependency_injection,
+    # inbox_repo: inbox_repository_dependency_injection,
+    # work_coordinator: work_coordinator_dependency_injection,
 ) -> JSONResponse:
-    description_identifier: Final[str] = hashlib.sha1(
-        request_model.description.encode("utf-8"), usedforsecurity=False
-    ).hexdigest()
-    async with cache_manager.guard_action(
-        request_model.email,
-        description_identifier,
-        description_identifier,
-        Action.CREATE,
-    ):
-        event: Event = Event(
-            name=EventName.USER_TICKET,
-            payload=UserTicket(
-                email=request_model.email,
-                time_raised=time_raised,
-                description=request_model.description,
-            ),
-        )
-        await event_streamer.emit_user_event(StreamName.USERS, event)
-        return JSONResponse(
-            {
-                "message": "Your report has been recorded",
-                "email": request_model.email,
-                "time": time_raised,
-            },
-            202,
-        )
+    await user_repo.create_user_ticket(
+        request_model.email, request_model.description, time_raised
+    )
+    # async with work_coordinator.external_work_context(user_repo, inbox_repo):
+    # event: Event = Event(
+    #     name=EventName.USER_TICKET,
+    #     payload=UserTicket(
+    #         email=request_model.email,
+    #         time_raised=time_raised,
+    #         description=request_model.description,
+    #     ),
+    # )
+    return JSONResponse(
+        {
+            "message": "Your report has been recorded",
+            "email": request_model.email,
+            "time": time_raised,
+        },
+        202,
+    )

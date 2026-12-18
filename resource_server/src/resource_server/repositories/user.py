@@ -6,7 +6,7 @@ from sqlalchemy import ColumnElement, Row, and_, delete, insert, select, update
 
 from resource_server.datastructures.exceptions import ResourceDeletedError
 from resource_server.models.data_transport.user import PrivateUserResult, UserResult
-from resource_server.models.database import PasswordRecoveryToken, User
+from resource_server.models.database import PasswordRecoveryToken, User, UserTicket
 from resource_server.repositories.domain import AbstractResourceWorkRepository
 
 
@@ -218,4 +218,16 @@ class UserRepository(AbstractResourceWorkRepository):
         async with self._work_scoped_session() as session:
             await session.execute(
                 update(User).where(User.id_ == user_id).values(last_login=login_time)
+            )
+
+    async def create_user_ticket(
+        self, user_email: str, description: str, time_raised: datetime | None = None
+    ) -> None:
+        async with self._work_scoped_session() as session:
+            await session.execute(
+                insert(UserTicket).values(
+                    email=user_email,
+                    description=description,
+                    time_raised=normalize_optional_datetime(time_raised),
+                )
             )
