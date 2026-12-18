@@ -118,7 +118,7 @@ async def register(
 
     async with work_coordinator.external_work_context(user_repo, inbox_repo):
         user: UserResult = await user_repo.add_user(
-            user_model.username, user_model.email, pw_hash
+            user_model.username, user_model.email, pw_hash, time_joined=time_joined
         )
         await cache_manager.hset_with_ttl(
             derive_cache_key(UserResult.resource_name, user.id_),
@@ -155,6 +155,7 @@ async def delete_user(
     user_repo: user_repository_dependency_injection,
     event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
     link_builder: hypermedia_link_builder_dependency_injection,
+    time_deleted: receipt_time_dependency_injection,
 ) -> JSONResponse:
     user_cache_key: Final[str] = derive_cache_key(UserResult.resource_name, username)
     user: UserResult | None = await cache_manager.distributed_get_or_load(
@@ -187,11 +188,10 @@ async def delete_user(
     if latest_intent == IntentFlag.RESOURCE_DELETION_PENDING_FLAG:
         raise HTTPException(409, "Account already queued for deletion")
 
-    deletion_time: Final[datetime] = datetime.now(UTC)
-    await user_repo.delete_user(user.id_, deletion_time=deletion_time)
+    await user_repo.delete_user(user.id_, deletion_time=time_deleted)
     await cache_manager.set_negative_mapping(user_cache_key)
 
-    payload: UserCleanup = UserCleanup(user_id=user.id_, time_deleted=deletion_time)
+    payload: UserCleanup = UserCleanup(user_id=user.id_, time_deleted=time_deleted)
 
     deletion_event: Event = Event(
         name=EventName.USER_CLEANUP,
@@ -204,7 +204,7 @@ async def delete_user(
             recipient=user.email,
             sender="noreply@tenjin.org",
             username=user.username,
-            time_of_request=deletion_time,
+            time_of_request=time_deleted,
         ).model_dump(),
     )
     await event_streamer.emit_user_events(
@@ -228,6 +228,7 @@ async def recover_password(
     user_repo: user_repository_dependency_injection,
     event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
     link_builder: hypermedia_link_builder_dependency_injection,
+    request_time: receipt_time_dependency_injection,
 ) -> JSONResponse:
     email_identity: bool = "@" in user_model.identity
     fetch_method = (
@@ -246,11 +247,10 @@ async def recover_password(
         )
 
     url_token: Final[str] = generate_url_token()
-    time_of_request: Final[datetime] = datetime.now(UTC)
     await user_repo.set_password_recovery_token(
         user.id_,
         url_token,
-        time_of_request + app_config.BUSINESS.PASSWORD_TOKEN_MAX_AGE,
+        request_time + app_config.BUSINESS.PASSWORD_TOKEN_MAX_AGE,
     )
 
     recovery_email: Final[Event] = Event(
@@ -259,7 +259,7 @@ async def recover_password(
             recipient=user.email,
             sender="noreply@tenjin.org",
             username=user.username,
-            time_of_request=time_of_request,
+            time_of_request=request_time,
             url_token=url_token,
         ).model_dump(),
     )
@@ -532,6 +532,7 @@ async def login(
     cache_manager: cache_manager_dependency_injection,
     user_repo: user_repository_dependency_injection,
     link_builder: hypermedia_link_builder_dependency_injection,
+    login_time: receipt_time_dependency_injection,
 ) -> EnrichedJSONResponse:
     email_identity: bool = "@" in user_model.identity
 
@@ -570,7 +571,6 @@ async def login(
             ),
         )
 
-    login_time = datetime.now(UTC)
     await user_repo.update_login(user.id_, login_time)
     return EnrichedJSONResponse(
         {

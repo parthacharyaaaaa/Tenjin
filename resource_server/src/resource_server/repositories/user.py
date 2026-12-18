@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from auxillary.utils import normalize_optional_datetime
 from sqlalchemy import ColumnElement, Row, and_, delete, insert, select, update
 
 from resource_server.models.data_transport.user import PrivateUserResult, UserResult
@@ -11,13 +12,21 @@ from resource_server.repositories.domain import AbstractResourceWorkRepository
 @dataclass(slots=True)
 class UserRepository(AbstractResourceWorkRepository):
     async def add_user(
-        self, username: str, email: str, password: bytes | bytearray
+        self,
+        username: str,
+        email: str,
+        password: bytes | bytearray,
+        *,
+        time_joined: datetime | None = None,
     ) -> UserResult:
         async with self._work_scoped_session() as session:
             user: User = (
                 await session.execute(
                     insert(User).values(
-                        username=username, email=email, pw_hash=password
+                        username=username,
+                        email=email,
+                        pw_hash=password,
+                        time_joined=normalize_optional_datetime(time_joined),
                     )
                 )
             ).scalar_one()
