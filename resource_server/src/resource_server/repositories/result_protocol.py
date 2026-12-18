@@ -1,11 +1,6 @@
-from typing import Any, ClassVar, LiteralString, override
+from typing import ClassVar, Final, LiteralString
 
-import orjson
 from auxillary.data_structures.dto import AbstractResult
-from auxillary.utils import json_repr
-from redis.typing import EncodableT, FieldT
-from sqlalchemy.sql.schema import Sequence
-from sqlalchemy.util.typing import Final
 
 _RESOURCE_NAME_PLACEHOLDER_SENTINEL: Final[LiteralString] = "__NONE__"
 
@@ -21,12 +16,3 @@ class AbstractDTO(AbstractResult):
             or cls.resource_name == _RESOURCE_NAME_PLACEHOLDER_SENTINEL
         ):
             raise ValueError("Missing class variable: resource_name")
-
-    @override
-    def __cache_repr__(self) -> dict[FieldT, EncodableT]:
-        mapping: Final[dict[str, Any]] = json_repr(self)
-
-        return {
-            k: orjson.dumps(v) if issubclass(type(v), Sequence) else v
-            for k, v in mapping.items()
-        }
