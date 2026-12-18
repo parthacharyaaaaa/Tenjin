@@ -6,7 +6,11 @@ from auxillary.utils import generic_error_handler
 from fastapi import FastAPI
 
 from resource_server.config.app_config import AppConfig
-from resource_server.depedencies.local import get_app_config, get_key_manager
+from resource_server.depedencies.local import (
+    get_app_config,
+    get_key_manager,
+    get_script_registry,
+)
 from resource_server.routers import ROUTER_PREFIXES, t_route_prefixes
 from resource_server.subsystems.key_manager import KeyManager
 
@@ -32,6 +36,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     register_routers(
         app, ROUTER_PREFIXES, common_prefix=app_config.CORE.APPLICATION_ROOT
     )
+
+    # Initialize Lua scripts with Redis server through DI function
+    get_script_registry()
 
     key_manager: Final[KeyManager] = get_key_manager()
     await key_manager.update_local_mapping()

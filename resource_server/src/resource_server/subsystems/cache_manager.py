@@ -1,6 +1,7 @@
 import time
 from dataclasses import dataclass
 from datetime import timedelta
+from enum import IntEnum
 from typing import (
     Any,
     Callable,
@@ -18,10 +19,12 @@ import orjson
 from auxillary.coordination import exponential_jittered_backoff
 from auxillary.data_structures.locks.lock import RedisInstanceLockFactory
 from auxillary.data_structures.locks.typing import SupportsBasicLockContext
+from auxillary.data_structures.redis_script_registry import RedisScriptRegistry
 from auxillary.singleton import SingletonMetaclass
 from auxillary.typing_utils import SupportsCache
 from auxillary.utils import cache_repr
 from redis.asyncio.client import Pipeline, Redis
+from redis.typing import EncodableT, KeyT
 from resource_auxillary.strings import NAME_SEPERATOR
 
 from resource_server.config.sub_config import CacheConfig
@@ -29,6 +32,7 @@ from resource_server.datastructures.exceptions import (
     CacheCoherenceError,
 )
 from resource_server.repositories.result_protocol import AbstractDTO
+from resource_server.scripts.lua.names import CacheScriptName
 
 DTO_T = TypeVar("DTO_T", bound=AbstractDTO)
 
@@ -39,11 +43,17 @@ type pagination_database_fallback_callable = Callable[
 ]
 
 
+class _InternalCacheResultFlag(IntEnum):
+    MISSING = 0
+    NEGATIVE = 1
+
+
 @dataclass(slots=True, weakref_slot=True, frozen=True)
 class CacheManager(metaclass=SingletonMetaclass):
     redis_client: Redis
     cache_config: CacheConfig
     lock_factory: RedisInstanceLockFactory
+    redis_script_registry: RedisScriptRegistry
 
     PAGINATION_SUB_KEY_SEPERATOR: ClassVar[LiteralString] = "-"
     CURSOR_UNDERIVABLE_SENTINEL: ClassVar[LiteralString] = "X"
@@ -73,10 +83,6 @@ class CacheManager(metaclass=SingletonMetaclass):
     @staticmethod
     def derive_cursor_from_pagination_key(key: str) -> str:
         return key.split(NAME_SEPERATOR)[2]
-
-    async def set_negative_string(self, key: str, *, ttl: int | None = None) -> None:
-        ttl = ttl or int(self.cache_config.TTL_EPHEMERAL.total_seconds())
-        await self.redis_client.set(key, self.cache_config.NF_SENTINEL_KEY, ex=ttl)
 
     async def set_negative_mapping(
         self, key: str, *, ttl: timedelta | None = None
@@ -108,31 +114,53 @@ class CacheManager(metaclass=SingletonMetaclass):
                 pipe.expire(name=names[idx], time=ttl)
             await pipe.execute()
 
-    async def check_negative_entry(
-        self,
-        cache_key: str,
-        cache_entry: dict | str,
-    ) -> bool:
-        if self.cache_config.NF_SENTINEL_KEY in cache_entry:
-            async with self.redis_client.pipeline() as pipe:
-                pipe.hset(cache_key, mapping=self.cache_config.NF_MAPPING)  # pyrefly: ignore[no-matching-overload]
-                pipe.expire(cache_key, self.cache_config.TTL_EPHEMERAL)
-                await pipe.execute()
-            return True
-        return False
+    async def _primitive_fetch_cache_hashmap(
+        self, cache_key: KeyT
+    ) -> dict[str, str] | _InternalCacheResultFlag:
+        result: dict[str, str] = await self.redis_client.hgetall(cache_key)  # pyrefly: ignore[bad-assignment]
+        if not result:  # Genuine miss
+            return _InternalCacheResultFlag.MISSING
+        if self.cache_config.NF_SENTINEL_KEY in result:  # Hit on negative entry
+            return _InternalCacheResultFlag.NEGATIVE
+        return result  # Genuine hit
 
-    async def _primitive_get_from_cache(
+    async def _fetch_and_promote_cache_hashmap(
         self,
-        cache_key: str,
-    ) -> tuple[dict[str, Any], int] | None:
-        async with self.redis_client.pipeline(transaction=False) as pipe:
-            pipe.hgetall(cache_key)
-            pipe.ttl(cache_key)
-            cache_entry, ttl = await pipe.execute()
-
-        if not cache_entry:
-            return None
-        return cache_entry, ttl
+        cache_key: KeyT,
+        *,
+        set_negative_entry: bool = True,
+        negative_entry_ttl: int | None = None,
+    ) -> dict[str, str] | _InternalCacheResultFlag:
+        """
+        Attempt to fetch (`HGETALL`) a given cache key and promote it's TTL on hits.
+        On cache misses, optionally set a negative value
+        """
+        argv: list[EncodableT] = [
+            self.cache_config.TTL_PROMOTION.total_seconds(),
+            self.cache_config.TTL_CAP.total_seconds(),
+            _InternalCacheResultFlag.NEGATIVE,
+            _InternalCacheResultFlag.MISSING,
+        ]
+        if set_negative_entry:
+            argv.extend(
+                (
+                    negative_entry_ttl
+                    or self.cache_config.TTL_EPHEMERAL.total_seconds(),
+                    self.cache_config.NF_SENTINEL_KEY,
+                    self.cache_config.NF_SENTINEL_VALUE,
+                )
+            )
+        result: dict[str, str] | int = await self.redis_client.evalsha(
+            self.redis_script_registry.registered_script_hashes[
+                CacheScriptName.FETCH_AND_PROMOTE
+            ],
+            1,
+            cache_key,
+            *argv,
+        )
+        if isinstance(result, int):
+            return _InternalCacheResultFlag(result)
+        return result
 
     async def _primitive_pagination_get_from_cache(
         self, page_key: str
@@ -157,43 +185,22 @@ class CacheManager(metaclass=SingletonMetaclass):
             result_collection[keys[i]] = (results[i], results[i + 1])
         return page_ttl, result_collection, cursor
 
-    async def _fetch_from_cache(
-        self,
-        cache_key: str,
-    ) -> dict[str, Any] | None:
-        res = await self._primitive_get_from_cache(cache_key)
-        if not res:
-            return None
-
-        cache_entry, ttl = res
-        if await self.check_negative_entry(cache_key, cache_entry):
-            return None
-
-        # Cache hit, and resource actually exists
-        await self.redis_client.expire(
-            cache_key,
-            int(
-                min(
-                    self.cache_config.TTL_CAP,
-                    self.cache_config.TTL_PROMOTION + timedelta(seconds=ttl),
-                ).total_seconds()
-            ),
-        )
-
-        return cache_entry
-
     async def distributed_get_or_load(
         self,
         key: str,
         fallback_coroutine: database_fallback_callable,
         return_dto: type[DTO_T],
     ) -> DTO_T | None:
-        result = await self._fetch_from_cache(key)
+        result: (
+            dict[str, str] | _InternalCacheResultFlag
+        ) = await self._fetch_and_promote_cache_hashmap(key)
         # Cache hit, either negative entry or actual entry found
-        if result:
+        if isinstance(result, dict):
             return return_dto.construct_from_cache(result)
+        if result == _InternalCacheResultFlag.NEGATIVE:
+            return None
 
-        # Upon cache miss, elect a leader to actually talk to DB
+        # Upon genuine cache miss, elect a leader to actually talk to DB
         lock_name: Final[str] = self.derive_lock_key(key)
         for _leader_attempt in range(self.cache_config.FETCH_MAX_RETRIES):
             leader_lock_context: Final[
@@ -227,17 +234,14 @@ class CacheManager(metaclass=SingletonMetaclass):
                         )
                         continue
 
-                    res = await self._primitive_get_from_cache(key)
-                    # Leader announced negative entry
-                    if res and self.cache_config.NF_SENTINEL_KEY in res:
-                        return None
-                    # Leader failed, try again
-                    if not res:
+                    res: (
+                        dict[str, str] | _InternalCacheResultFlag
+                    ) = await self._primitive_fetch_cache_hashmap(key)  # Read-Only
+                    if isinstance(res, dict):  # Hit!
+                        return return_dto.construct_from_cache(res)
+                    if res == _InternalCacheResultFlag.MISSING:  # leader failed
                         break
-                    cache_entry = res[0]
-                    if isinstance(cache_entry, dict):
-                        return return_dto.construct_from_cache(cache_entry)
-                    return return_dto.construct_from_cache(orjson.loads(cache_entry))
+                    return None  # Negative mapping/genuine cache miss
 
         raise CacheCoherenceError(f"Failed to fetch {key}")
 
