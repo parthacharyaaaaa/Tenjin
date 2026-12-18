@@ -78,7 +78,6 @@ async def get_anime(
         derive_cache_key(Anime.__tablename__, anime_id),
         partial(anime_repo.get_anime, anime_id),
         AnimeResult,
-        fetch_dtype="string",
     )
 
     if not anime:
@@ -111,7 +110,6 @@ async def sub_anime(
         cache_key,
         partial(anime_repo.get_anime, anime_id),
         AnimeResult,
-        fetch_dtype="string",
     )
 
     if not anime:
@@ -182,7 +180,6 @@ async def unsub_anime(
         cache_key,
         partial(anime_repo.get_anime, anime_id),
         AnimeResult,
-        fetch_dtype="string",
     )
 
     if not anime:
@@ -242,7 +239,6 @@ async def get_animes(
         pagination_cache_key,
         partial(anime_repo.get_animes, cursor, search_param, genres),
         AnimeResult,
-        fetch_dtype="string",
     )
 
     if next_cursor == CacheManager.CURSOR_UNDERIVABLE_SENTINEL:
@@ -275,7 +271,6 @@ async def get_anime_links(
         derive_cache_key(Anime.__tablename__, anime_id),
         partial(anime_repo.get_anime, anime_id),
         AnimeResult,
-        fetch_dtype="string",
     )
 
     if not anime:
@@ -305,7 +300,6 @@ async def get_anime_forums(
         derive_cache_key(Anime.__tablename__, anime_id),
         partial(anime_repo.get_anime, anime_id),
         AnimeResult,
-        fetch_dtype="string",
     )
 
     if not anime:

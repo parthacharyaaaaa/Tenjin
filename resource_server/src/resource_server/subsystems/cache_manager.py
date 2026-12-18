@@ -112,118 +112,62 @@ class CacheManager(metaclass=SingletonMetaclass):
         self,
         cache_key: str,
         cache_entry: dict | str,
-        *,
-        dtype: Literal["mapping", "string"] = "mapping",
     ) -> bool:
-        if dtype == "mapping" and self.cache_config.NF_SENTINEL_KEY in cache_entry:
+        if self.cache_config.NF_SENTINEL_KEY in cache_entry:
             async with self.redis_client.pipeline() as pipe:
                 pipe.hset(cache_key, mapping=self.cache_config.NF_MAPPING)  # pyrefly: ignore[no-matching-overload]
                 pipe.expire(cache_key, self.cache_config.TTL_EPHEMERAL)
                 await pipe.execute()
-            return True
-
-        if dtype == "string" and cache_entry == self.cache_config.NF_SENTINEL_KEY:
-            await self.redis_client.set(
-                cache_key,
-                self.cache_config.NF_SENTINEL_KEY,
-                int(self.cache_config.TTL_EPHEMERAL.total_seconds()),
-            )
             return True
         return False
 
     async def _primitive_get_from_cache(
         self,
         cache_key: str,
-        counter_fields: Mapping[str, str],
-        *,
-        dtype: Literal["mapping", "string"] = "mapping",
     ) -> tuple[dict[str, Any], int] | None:
         async with self.redis_client.pipeline(transaction=False) as pipe:
-            if dtype == "mapping":
-                pipe.hgetall(cache_key)
-            else:
-                pipe.get(cache_key)
+            pipe.hgetall(cache_key)
             pipe.ttl(cache_key)
-
-            for map_name in counter_fields.values():
-                pipe.hget(map_name, cache_key)
-
-            cache_entry, ttl, *counters = await pipe.execute()
+            cache_entry, ttl = await pipe.execute()
 
         if not cache_entry:
             return None
-
-        if isinstance(cache_entry, dict):
-            for idx, field in enumerate(counter_fields.keys()):
-                cache_entry[field] += int(counters[idx] or 0)
-            return cache_entry, ttl
-
-        materialized_entry: dict[str, Any] = orjson.loads(cache_entry)
-        for idx, field in enumerate(counter_fields.keys()):
-            materialized_entry[field] += int(counters[idx] or 0)
-        return materialized_entry, ttl
+        return cache_entry, ttl
 
     async def _primitive_pagination_get_from_cache(
-        self,
-        page_key: str,
-        counter_fields: Mapping[str, str],
-        *,
-        dtype: Literal["mapping", "string"] = "mapping",
-    ) -> tuple[int, list[str], list[tuple[dict[str, Any] | None, int]], str]:
+        self, page_key: str
+    ) -> tuple[int, dict[str, tuple[dict[str, Any], int] | None], str]:
         keys: list[str] = await self.redis_client.lrange(page_key, 0, -1)  # pyrefly: ignore[not-async, bad-assignment]
         cursor: str = keys.pop(-1)
         async with self.redis_client.pipeline(transaction=False) as pipe:
             pipe.ttl(page_key)
             for key in keys:
-                if dtype == "mapping":
-                    pipe.hgetall(key)
-                else:
-                    pipe.get(key)
+                pipe.hgetall(key)
                 pipe.ttl(key)
-                for map_name in counter_fields.values():
-                    pipe.hget(map_name, key)
 
             page_ttl, *results = await pipe.execute()
 
-        result_collections: list[tuple[dict[str, Any] | None, int]] = []
-        for i in range(0, len(results), 2 + len(counter_fields)):
-            member_entry, member_ttl, *member_counters = results[
-                i : i + 2 + len(counter_fields)
-            ]
+        result_collection: dict[str, tuple[dict[str, Any], int] | None] = {}
+        for i in range(len(keys)):
             if (
-                member_entry == self.cache_config.NF_MAPPING or member_ttl == -2
-            ):  # TTL for non-existent keys
-                result_collections.append((None, member_ttl))
+                results[i] == self.cache_config.NF_MAPPING or results[i + 1] == -2
+            ):  # TTL for non-existent keys in Redis
+                result_collection[keys[i]] = None
                 continue
-
-            if isinstance(member_entry, dict):
-                for idx, field in enumerate(counter_fields.keys()):
-                    member_entry[field] += int(member_counters[idx] or 0)
-                    result_collections.append((member_entry, member_ttl))
-            else:
-                materialized_entry: dict[str, Any] = orjson.loads(member_entry)  # type: ignore[reportArgumentType]
-                for idx, field in enumerate(counter_fields.keys()):
-                    materialized_entry[field] += int(member_counters[idx] or 0)
-                    result_collections.append((materialized_entry, member_ttl))
-
-        return page_ttl, keys, result_collections, cursor
+            result_collection[keys[i]] = (results[i], results[i + 1])
+        return page_ttl, result_collection, cursor
 
     async def _fetch_from_cache(
         self,
         cache_key: str,
-        counter_fields: Mapping[str, str] | None,
-        *,
-        dtype: Literal["mapping", "string"] = "mapping",
     ) -> dict[str, Any] | None:
-        res = await self._primitive_get_from_cache(
-            cache_key, counter_fields or {}, dtype=dtype
-        )
+        res = await self._primitive_get_from_cache(cache_key)
         if not res:
             return None
 
         cache_entry, ttl = res
-        if await self.check_negative_entry(cache_key, cache_entry, dtype=dtype):
-            return self.cache_config.NF_MAPPING
+        if await self.check_negative_entry(cache_key, cache_entry):
+            return None
 
         # Cache hit, and resource actually exists
         await self.redis_client.expire(
@@ -243,16 +187,10 @@ class CacheManager(metaclass=SingletonMetaclass):
         key: str,
         fallback_coroutine: database_fallback_callable,
         return_dto: type[DTO_T],
-        *,
-        fetch_dtype: Literal["mapping", "string"] = "mapping",
     ) -> DTO_T | None:
-        result = await self._fetch_from_cache(
-            key, return_dto.counter_fields_map, dtype=fetch_dtype
-        )
+        result = await self._fetch_from_cache(key)
         # Cache hit, either negative entry or actual entry found
         if result:
-            if self.cache_config.NF_SENTINEL_KEY in result:
-                return None
             return return_dto.construct_from_cache(result)
 
         # Upon cache miss, elect a leader to actually talk to DB
@@ -270,10 +208,7 @@ class CacheManager(metaclass=SingletonMetaclass):
                 async with leader_lock_context:
                     result_dto: AbstractDTO | None = await fallback_coroutine()
                     if not result_dto:
-                        if fetch_dtype == "mapping":
-                            await self.set_negative_mapping(key)
-                        else:
-                            await self.set_negative_string(key)
+                        await self.set_negative_mapping(key)
                         return None
                     await self.hset_with_ttl(
                         key, cache_repr(result_dto), self.cache_config.TTL_STRONG
@@ -292,9 +227,7 @@ class CacheManager(metaclass=SingletonMetaclass):
                         )
                         continue
 
-                    res = await self._primitive_get_from_cache(
-                        key, return_dto.counter_fields_map, dtype=fetch_dtype
-                    )
+                    res = await self._primitive_get_from_cache(key)
                     # Leader announced negative entry
                     if res and self.cache_config.NF_SENTINEL_KEY in res:
                         return None
@@ -312,22 +245,20 @@ class CacheManager(metaclass=SingletonMetaclass):
         self,
         page_key: str,
         return_dto: type[DTO_T],
-        *,
-        element_dtype: Literal["mapping", "string"] = "mapping",
     ) -> tuple[tuple[DTO_T | None, ...] | None, str | None]:
         (
             page_ttl,
-            keys,
             paginated_entries,
             cursor,
-        ) = await self._primitive_pagination_get_from_cache(
-            page_key, return_dto.counter_fields_map, dtype=element_dtype
-        )
+        ) = await self._primitive_pagination_get_from_cache(page_key)
 
-        if all(i[0] for i in paginated_entries):
+        if all(paginated_entries.values()):
             # Cached page clean
             await self._promote_paginated_result(
-                page_key, page_ttl, keys, [i[1] for i in paginated_entries]
+                page_key,
+                page_ttl,
+                tuple(paginated_entries.keys()),
+                tuple(i[1] for i in paginated_entries.values()),  # pyrefly: ignore[unsupported-operation]
             )
         else:
             # Cached page dirty
@@ -338,8 +269,10 @@ class CacheManager(metaclass=SingletonMetaclass):
         return (
             tuple(
                 map(
-                    lambda x: return_dto.construct_from_cache(x[0]) if x[0] else None,
-                    paginated_entries,
+                    lambda x: (
+                        return_dto.construct_from_cache(x[0]) if x is not None else None
+                    ),
+                    paginated_entries.values(),
                 )
             ),
             cursor,
@@ -352,10 +285,9 @@ class CacheManager(metaclass=SingletonMetaclass):
         return_dto: type[DTO_T],
         *,
         member_identifier: str = "id_",
-        fetch_dtype: Literal["mapping", "string"] = "mapping",
     ) -> tuple[list[DTO_T], str | None]:
         cached_results, next_cursor = await self._fetch_paginated_resources(
-            page_key, return_dto, element_dtype=fetch_dtype
+            page_key, return_dto
         )
 
         if cached_results and all(cached_results):
@@ -380,7 +312,7 @@ class CacheManager(metaclass=SingletonMetaclass):
                         {getattr(i, member_identifier): i for i in results},
                         self.derive_cursor_from_pagination_key(page_key),
                     )
-                    return results, self.CURSOR_UNDERIVABLE_SENTINEL  # type: ignore[reportReturnType]
+                    return results, self.CURSOR_UNDERIVABLE_SENTINEL  # type: ignore
             else:
                 for attempt in range(
                     1, self.cache_config.FETCH_WAITING_MAX_INTERVALS + 1
@@ -394,17 +326,19 @@ class CacheManager(metaclass=SingletonMetaclass):
                         )
                         continue
 
-                    *_, res, _ = await self._primitive_pagination_get_from_cache(
-                        page_key, return_dto.counter_fields_map, dtype=fetch_dtype
-                    )
+                    (
+                        page_ttl,
+                        res,
+                        cursor,
+                    ) = await self._primitive_pagination_get_from_cache(page_key)
                     # Leader failed, try again
-                    if not res:
+                    if page_ttl == -2:
                         break
                     return (
                         list(
                             map(
                                 lambda x: return_dto.construct_from_cache(x),
-                                (r[0] for r in res if r[0]),
+                                (i[0] for i in res.values() if i),
                             )
                         ),
                         next_cursor,
@@ -416,8 +350,8 @@ class CacheManager(metaclass=SingletonMetaclass):
         self,
         page_key: str,
         page_ttl: int,
-        member_keys: list[str],
-        member_ttls: list[int],
+        member_keys: Sequence[str],
+        member_ttls: Sequence[int],
     ) -> None:
         # Promote TTls
         async with self.redis_client.pipeline() as pipe:
