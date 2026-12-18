@@ -1,4 +1,3 @@
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -336,7 +335,6 @@ class User(SoftDeletionMixin, Base):
     )
 
 
-@dataclass
 class UserTicket(Base):
     __tablename__ = "user_tickets"
 
@@ -362,7 +360,6 @@ class UserTicket(Base):
     )
 
 
-@dataclass
 class PasswordRecoveryToken(Base):
     __tablename__ = "password_recovery_tokens"
 
@@ -384,7 +381,6 @@ class PasswordRecoveryToken(Base):
     )
 
 
-@dataclass
 class Anime(Base):
     __tablename__ = StrongEntity.ANIME
 
@@ -408,7 +404,6 @@ class Anime(Base):
     __table_args__ = (CheckConstraint(members >= 0, "check_members_positive"),)
 
 
-@dataclass
 class Genre(Base):
     __tablename__ = StrongEntity.GENRE
 
