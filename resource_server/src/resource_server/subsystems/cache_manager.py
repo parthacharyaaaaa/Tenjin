@@ -1,8 +1,6 @@
-import asyncio
 import time
 from dataclasses import dataclass
 from datetime import timedelta
-from random import randint
 from typing import (
     Any,
     Callable,
@@ -17,6 +15,7 @@ from typing import (
 )
 
 import orjson
+from auxillary.coordination import exponential_jittered_backoff
 from auxillary.data_structures.locks.lock import RedisInstanceLockFactory
 from auxillary.data_structures.locks.typing import SupportsBasicLockContext
 from auxillary.singleton import SingletonMetaclass
@@ -109,23 +108,6 @@ class CacheManager(metaclass=SingletonMetaclass):
                 pipe.expire(name=names[idx], time=ttl)
             await pipe.execute()
 
-    async def fetch_global_counters(
-        self, hashmaps: Sequence[str], identifiers: Sequence[str]
-    ) -> dict[str, list[int | None]]:
-        async with self.redis_client.pipeline(transaction=False) as pipe:
-            for hashmap in hashmaps:
-                for identifer in identifiers:
-                    pipe.hget(hashmap, identifer)
-            counters: list[int | None] = [
-                res if res is None else int(res) for res in await pipe.execute()
-            ]
-        counter_mapping: dict[str, list[int | None]] = {}
-        step: int = len(identifiers)
-
-        for idx, hashmap in enumerate(hashmaps):
-            counter_mapping[hashmap] = counters[step * idx : step * (idx + 1)]
-        return counter_mapping
-
     async def check_negative_entry(
         self,
         cache_key: str,
@@ -135,7 +117,7 @@ class CacheManager(metaclass=SingletonMetaclass):
     ) -> bool:
         if dtype == "mapping" and self.cache_config.NF_SENTINEL_KEY in cache_entry:
             async with self.redis_client.pipeline() as pipe:
-                pipe.hset(cache_key, mapping=self.cache_config.NF_MAPPING)
+                pipe.hset(cache_key, mapping=self.cache_config.NF_MAPPING)  # pyrefly: ignore[no-matching-overload]
                 pipe.expire(cache_key, self.cache_config.TTL_EPHEMERAL)
                 await pipe.execute()
             return True
@@ -188,7 +170,7 @@ class CacheManager(metaclass=SingletonMetaclass):
         *,
         dtype: Literal["mapping", "string"] = "mapping",
     ) -> tuple[int, list[str], list[tuple[dict[str, Any] | None, int]], str]:
-        keys: list[str] = await self.redis_client.lrange(page_key, 0, -1)  # pyrefly: ignore[not-async]
+        keys: list[str] = await self.redis_client.lrange(page_key, 0, -1)  # pyrefly: ignore[not-async, bad-assignment]
         cursor: str = keys.pop(-1)
         async with self.redis_client.pipeline(transaction=False) as pipe:
             pipe.ttl(page_key)
@@ -298,17 +280,15 @@ class CacheManager(metaclass=SingletonMetaclass):
                     )
                     return result_dto  # type: ignore[reportReturnType]
             else:
-                for _ in range(1, self.cache_config.FETCH_WAITING_MAX_INTERVALS + 1):
+                for attempt in range(
+                    1, self.cache_config.FETCH_WAITING_MAX_INTERVALS + 1
+                ):
                     if await self.redis_client.get(lock_name):
-                        await asyncio.sleep(
-                            self.cache_config.FETCH_WAITING_INITIAL_INTERVAL.total_seconds()
-                            * randint(
-                                1,
-                                int(
-                                    self.cache_config.FETCH_WAITING_JITTER.total_seconds()
-                                ),
-                            )  # nosec
-                            ** self.cache_config.FETCH_WAITING_EXPONENT
+                        await exponential_jittered_backoff(
+                            self.cache_config.FETCH_MAX_WAITING_INTERVAL,
+                            self.cache_config.FETCH_WAITING_INITIAL_INTERVAL,
+                            attempt,
+                            exponential=self.cache_config.FETCH_WAITING_EXPONENT,
                         )
                         continue
 
@@ -402,17 +382,15 @@ class CacheManager(metaclass=SingletonMetaclass):
                     )
                     return results, self.CURSOR_UNDERIVABLE_SENTINEL  # type: ignore[reportReturnType]
             else:
-                for _ in range(1, self.cache_config.FETCH_WAITING_MAX_INTERVALS + 1):
+                for attempt in range(
+                    1, self.cache_config.FETCH_WAITING_MAX_INTERVALS + 1
+                ):
                     if await self.redis_client.get(lock_name):
-                        await asyncio.sleep(
-                            self.cache_config.FETCH_WAITING_INITIAL_INTERVAL.total_seconds()
-                            * randint(
-                                1,
-                                int(
-                                    self.cache_config.FETCH_WAITING_JITTER.total_seconds()
-                                ),
-                            )  # nosec
-                            ** self.cache_config.FETCH_WAITING_EXPONENT
+                        await exponential_jittered_backoff(
+                            self.cache_config.FETCH_MAX_WAITING_INTERVAL,
+                            self.cache_config.FETCH_WAITING_INITIAL_INTERVAL,
+                            attempt,
+                            exponential=self.cache_config.FETCH_WAITING_EXPONENT,
                         )
                         continue
 

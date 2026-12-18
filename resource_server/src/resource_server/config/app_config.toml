@@ -43,8 +43,8 @@ TTL_EPHEMERAL=60            # seconds
 TTL_OPERATIONAL_LOCK=5      # seconds
 
 TTL_FETCH_LOCK=1000                     # milliseconds
-FETCH_WAITING_INITIAL_INTERVAL=5        # milliseconds
-FETCH_WAITING_JITTER=1                  # milliseconds
+FETCH_WAITING_INITIAL_INTERVAL=2        # milliseconds
+FETCH_MAX_WAITING_INTERVAL=500          # milliseconds
 FETCH_WAITING_EXPONENT=2
 FETCH_WAITING_MAX_INTERVALS=5
 

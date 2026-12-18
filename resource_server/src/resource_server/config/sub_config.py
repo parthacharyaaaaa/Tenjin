@@ -68,7 +68,7 @@ class CacheConfig(BasicCacheTTLConfig, BasicNegativeCacheConfig, BaseModel):
     # Fetch locks, for thundering herds
     TTL_FETCH_LOCK: timedelta_ms
     FETCH_WAITING_INITIAL_INTERVAL: timedelta_ms
-    FETCH_WAITING_JITTER: timedelta_ms
+    FETCH_MAX_WAITING_INTERVAL: timedelta_ms
     FETCH_WAITING_EXPONENT: Annotated[int, Field(ge=1, default=2)]
     FETCH_WAITING_MAX_INTERVALS: Annotated[int, Field(ge=1)]
     FETCH_MAX_RETRIES: Annotated[int, Field(ge=0)]
