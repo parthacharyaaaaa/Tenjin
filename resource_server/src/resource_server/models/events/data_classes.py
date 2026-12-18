@@ -46,6 +46,11 @@ class CounterUpdateData(BaseModel):
         )
 
 
+@dataclasses.dataclass(slots=True, frozen=True, validate_on_init=True, kw_only=True)
+class EmailData:
+    sender: str
+
+
 PostDownstreamCommentDeletionData = DownstreamDeletionData(
     parent_relation_name=derive_sqla_relation_name(Post),
     parent_relation_referred_column=derive_sqla_instrumented_attribute_column_name(

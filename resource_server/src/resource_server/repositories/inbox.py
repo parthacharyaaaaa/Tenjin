@@ -1,6 +1,11 @@
 from typing import Final, Literal, overload
 
-from resource_auxillary.events import DatabaseCounterUpdate, DownstreamDeletion, Event
+from resource_auxillary.events import (
+    DatabaseCounterUpdate,
+    DownstreamDeletion,
+    EmailDispatch,
+    Event,
+)
 from resource_auxillary.models.events.registry import SUBEVENT_TYPE_MAPPING
 from sqlalchemy.sql.expression import insert
 
@@ -13,7 +18,7 @@ class InboxRepository(AbstractResourceWorkRepository):
     async def insert_event(
         self,
         event: Event,
-        *side_effects: DatabaseCounterUpdate | DownstreamDeletion,
+        *side_effects: DatabaseCounterUpdate | DownstreamDeletion | EmailDispatch,
         return_event_id: Literal[True],
     ) -> int: ...
 
@@ -21,14 +26,14 @@ class InboxRepository(AbstractResourceWorkRepository):
     async def insert_event(
         self,
         event: Event,
-        *side_effects: DatabaseCounterUpdate | DownstreamDeletion,
+        *side_effects: DatabaseCounterUpdate | DownstreamDeletion | EmailDispatch,
         return_event_id: Literal[False] = False,
     ) -> None: ...
 
     async def insert_event(
         self,
         event: Event,
-        *side_effects: DatabaseCounterUpdate | DownstreamDeletion,
+        *side_effects: DatabaseCounterUpdate | DownstreamDeletion | EmailDispatch,
         return_event_id: bool = False,
     ) -> int | None:
         async with self._work_scoped_session() as session:

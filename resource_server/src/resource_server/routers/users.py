@@ -12,22 +12,27 @@ from fastapi.responses import JSONResponse
 from resource_auxillary.cache import (
     derive_cache_key,
 )
-from resource_auxillary.datastructures.payloads.emails import (
-    UserDeletionEmailPayload,
-    UserRecoveryEmailPayload,
-    UserRegistrationEmailPayload,
+from resource_auxillary.datastructures.payloads.assosciation import (
+    BaseUserAssosciation,
 )
 from resource_auxillary.datastructures.payloads.standalone import UserCleanup
 from resource_auxillary.events import (
+    DownstreamDeletion,
+    EmailDispatch,
     Event,
 )
-from resource_auxillary.strings import Action, EventName, IntentFlag, StreamName
+from resource_auxillary.strings import EventName
 
 from resource_server.config.app_config import AppConfig
 from resource_server.config.database_constants import UserConstants
+from resource_server.datastructures.exceptions import (
+    ResourceDeletedError,
+    UniquenessViolationError,
+)
 from resource_server.datastructures.requests import SortOption
 from resource_server.depedencies.annotations import (
     anime_repository_dependency_injection,
+    app_config_dependency_injection,
     cache_manager_dependency_injection,
     forum_repository_dependency_injection,
     hypermedia_link_builder_dependency_injection,
@@ -39,11 +44,18 @@ from resource_server.depedencies.annotations import (
 )
 from resource_server.depedencies.local import (
     get_app_config,
-    get_event_streamer,
 )
 from resource_server.depedencies.request import (
     cursor_preprocessor,
     preprocess_sort_option,
+)
+from resource_server.models.events.downstream_deletion import (
+    prepare_downstream_deletion_events,
+)
+from resource_server.models.events.emails import (
+    prepare_user_deletion_event_email,
+    prepare_user_password_recovery_event_email,
+    prepare_user_registration_event_email,
 )
 from resource_server.models.requests import (
     GenericUserIdentificationModel,
@@ -58,7 +70,6 @@ from resource_server.repositories.user import (
     UserResult,
 )
 from resource_server.subsystems.cache_manager import CacheManager
-from resource_server.subsystems.event_streamer import EventStreamer
 from resource_server.utils.helpers import generate_url_token
 from resource_server.utils.hypermedia import (
     paginated_collection_hypermedia,
@@ -72,13 +83,12 @@ USERS: Final[APIRouter] = APIRouter()
 @USERS.post("/")
 async def register(
     user_model: UserCreationModel,
-    app_config: Annotated[AppConfig, Depends(get_app_config)],
+    app_config: app_config_dependency_injection,
     cache_manager: cache_manager_dependency_injection,
     user_repo: user_repository_dependency_injection,
     inbox_repo: inbox_repository_dependency_injection,
     work_coordinator: work_coordinator_dependency_injection,
     link_builder: hypermedia_link_builder_dependency_injection,
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
     request: Request,
     time_joined: receipt_time_dependency_injection,
 ) -> EnrichedJSONResponse:
@@ -117,27 +127,33 @@ async def register(
     pw_hash = bcrypt_hash_password(user_model.password)
 
     async with work_coordinator.external_work_context(user_repo, inbox_repo):
-        user: UserResult = await user_repo.add_user(
-            user_model.username, user_model.email, pw_hash, time_joined=time_joined
+        try:
+            user: UserResult = await user_repo.add_user(
+                user_model.username, user_model.email, pw_hash, time_joined=time_joined
+            )
+        except UniquenessViolationError as e:
+            raise HTTPException(
+                409, "A user with this username and/or this email already exists"
+            ) from e
+        email_updates: tuple[EmailDispatch, ...] = (
+            prepare_user_registration_event_email(
+                app_config.BUSINESS.EMAIL_ADDRESS,
+                user.email,
+                user.username,
+                str(request.url_for("get_user", username=user.username)),
+            )
         )
-        await cache_manager.hset_with_ttl(
-            derive_cache_key(UserResult.resource_name, user.id_),
-            json_repr(user),
-            app_config.CACHE.TTL_WEAK,
+        registration_event: Final[Event] = Event(
+            name=EventName.USER_REGISTRATION,
+            payload=BaseUserAssosciation(user_id=user.id_),
         )
+        await inbox_repo.insert_event(registration_event, *email_updates)
 
-        registration_email_event: Final[Event] = Event(
-            name=EventName.USER_PASSWORD_RECOVERY_EMAIL,
-            payload=UserRegistrationEmailPayload(
-                recipient=user.email,
-                sender="noreply@tenjin.org",
-                username=user.username,
-                profile_url=str(request.url_for("get_user", username=user.username)),
-            ).model_dump(),
-        )
-        await event_streamer.emit_user_event(
-            StreamName.USER_EMAILS, registration_email_event
-        )
+    # await cache_manager.hset_with_ttl(
+    #     derive_cache_key(UserResult.resource_name, user.id_),
+    #     json_repr(user),
+    #     app_config.CACHE.TTL_WEAK,
+    # )
 
     return EnrichedJSONResponse(
         {"message": "account created", "user": json_repr(user)},
@@ -153,9 +169,11 @@ async def delete_user(
     deletion_model: UserPasswordModel,
     cache_manager: cache_manager_dependency_injection,
     user_repo: user_repository_dependency_injection,
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
     link_builder: hypermedia_link_builder_dependency_injection,
     time_deleted: receipt_time_dependency_injection,
+    app_config: app_config_dependency_injection,
 ) -> JSONResponse:
     user_cache_key: Final[str] = derive_cache_key(UserResult.resource_name, username)
     user: UserResult | None = await cache_manager.distributed_get_or_load(
@@ -178,38 +196,28 @@ async def delete_user(
             ),
         )
 
-    # User deleting self, so both user and resource identifier are identical
-    lock, latest_intent = await cache_manager.fetch_indicators(
-        username, username, UserResult.resource_name, Action.DELETE
-    )
+    # await cache_manager.set_negative_mapping(user_cache_key)
+    async with work_coordinator.external_work_context(user_repo, inbox_repo):
+        try:
+            await user_repo.delete_user(user.id_, deletion_time=time_deleted)
+        except ResourceDeletedError as e:
+            raise HTTPException(410, str(e)) from e
 
-    if lock:
-        raise HTTPException(409, "Identical operation underway")
-    if latest_intent == IntentFlag.RESOURCE_DELETION_PENDING_FLAG:
-        raise HTTPException(409, "Account already queued for deletion")
+        deletion_event: Event = Event(
+            name=EventName.USER_CLEANUP,
+            payload=UserCleanup(user_id=user.id_, time_deleted=time_deleted),
+        )
+        downstream_deletion_events: tuple[DownstreamDeletion, ...] = (
+            prepare_downstream_deletion_events(EventName.USER_CLEANUP, user.id_)
+        )
+        email_events: tuple[EmailDispatch, ...] = prepare_user_deletion_event_email(
+            app_config.BUSINESS.EMAIL_ADDRESS, user.email, user.username, time_deleted
+        )
 
-    await user_repo.delete_user(user.id_, deletion_time=time_deleted)
-    await cache_manager.set_negative_mapping(user_cache_key)
+        await inbox_repo.insert_event(
+            deletion_event, *downstream_deletion_events, *email_events
+        )
 
-    payload: UserCleanup = UserCleanup(user_id=user.id_, time_deleted=time_deleted)
-
-    deletion_event: Event = Event(
-        name=EventName.USER_CLEANUP,
-        payload=payload,
-    )
-
-    deletion_email_event: Final[Event] = Event(
-        name=EventName.USER_PASSWORD_RECOVERY_EMAIL,
-        payload=UserDeletionEmailPayload(
-            recipient=user.email,
-            sender="noreply@tenjin.org",
-            username=user.username,
-            time_of_request=time_deleted,
-        ).model_dump(),
-    )
-    await event_streamer.emit_user_events(
-        {StreamName.USERS: deletion_event, StreamName.USER_EMAILS: deletion_email_event}
-    )
     return JSONResponse(
         {
             "message": "Account marked for deletion",
@@ -226,7 +234,8 @@ async def recover_password(
     user_model: GenericUserIdentificationModel,
     app_config: Annotated[AppConfig, Depends(get_app_config)],
     user_repo: user_repository_dependency_injection,
-    event_streamer: Annotated[EventStreamer, Depends(get_event_streamer)],
+    inbox_repo: inbox_repository_dependency_injection,
+    work_coordinator: work_coordinator_dependency_injection,
     link_builder: hypermedia_link_builder_dependency_injection,
     request_time: receipt_time_dependency_injection,
 ) -> JSONResponse:
@@ -247,26 +256,28 @@ async def recover_password(
         )
 
     url_token: Final[str] = generate_url_token()
-    await user_repo.set_password_recovery_token(
-        user.id_,
-        url_token,
-        request_time + app_config.BUSINESS.PASSWORD_TOKEN_MAX_AGE,
-    )
+    async with work_coordinator.external_work_context(user_repo, inbox_repo):
+        await user_repo.set_password_recovery_token(
+            user.id_,
+            url_token,
+            datetime.now(UTC) + app_config.BUSINESS.PASSWORD_TOKEN_MAX_AGE,
+        )
 
-    recovery_email: Final[Event] = Event(
-        name=EventName.USER_PASSWORD_RECOVERY_EMAIL,
-        payload=UserRecoveryEmailPayload(
-            recipient=user.email,
-            sender="noreply@tenjin.org",
-            username=user.username,
-            time_of_request=request_time,
-            url_token=url_token,
-        ).model_dump(),
-    )
-    await event_streamer.emit_user_event(
-        StreamName.USER_EMAILS,
-        recovery_email,
-    )
+        email_events: tuple[EmailDispatch, ...] = (
+            prepare_user_password_recovery_event_email(
+                sender_email=app_config.BUSINESS.EMAIL_ADDRESS,
+                user_email=user.email,
+                username=user.username,
+                request_time=request_time,
+                url_token=url_token,
+            )
+        )
+        recovery_event: Final[Event] = Event(
+            name=EventName.USER_PASSWORD_RECOVERY,
+            payload=BaseUserAssosciation(user_id=user.id_),
+        )
+        await inbox_repo.insert_event(recovery_event, *email_events)
+
     return JSONResponse({"message": "An email has been sent to account"}, 202)
 
 

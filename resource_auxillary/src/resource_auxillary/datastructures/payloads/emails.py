@@ -5,14 +5,11 @@ from pydantic.main import BaseModel
 
 from resource_auxillary.datastructures.payloads._utils import string_whitespace_remover
 from resource_auxillary.datastructures.payloads.annotations import (
-    email_annotation,
     utc_datetime_annotation,
 )
 
 
-class BaseUserEmailPayload(BaseModel):
-    recipient: email_annotation
-    sender: email_annotation
+class BaseUserEmailPayload(BaseModel): ...
 
 
 class UserRecoveryEmailPayload(BaseUserEmailPayload):

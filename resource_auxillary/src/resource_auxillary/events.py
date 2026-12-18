@@ -7,6 +7,7 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 from pydantic.fields import computed_field
 from redis.typing import EncodableT, FieldT
 
+from resource_auxillary.datastructures.payloads.annotations import email_annotation
 from resource_auxillary.strings import (
     NAME_SEPERATOR,
     EventName,
@@ -31,13 +32,25 @@ class DatabaseCounterUpdate(BasicCounterUpdate):
 
 
 class DownstreamDeletion(BaseModel):
-    mode_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(
+        frozen=True, arbitrary_types_allowed=False, extra="forbid"
+    )
 
     parent_primary_key: int
     parent_relation_name: str
     parent_relation_referred_column: str
     orphaned_relation_name: str
     orphaned_relation_referral_column: str
+
+
+class EmailDispatch(BaseModel):
+    model_config = ConfigDict(
+        frozen=True, arbitrary_types_allowed=False, extra="forbid"
+    )
+
+    sender: email_annotation
+    receiver: email_annotation
+    body_parameters: dict[str, Any]
 
 
 class IntentUpdate(BaseModel):

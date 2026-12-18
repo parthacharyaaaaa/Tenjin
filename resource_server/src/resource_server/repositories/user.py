@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from auxillary.utils import normalize_optional_datetime
 from sqlalchemy import ColumnElement, Row, and_, delete, insert, select, update
 
+from resource_server.datastructures.exceptions import ResourceDeletedError
 from resource_server.models.data_transport.user import PrivateUserResult, UserResult
 from resource_server.models.database import PasswordRecoveryToken, User
 from resource_server.repositories.domain import AbstractResourceWorkRepository
@@ -162,15 +163,24 @@ class UserRepository(AbstractResourceWorkRepository):
             ).scalar_one()
 
     async def delete_user(
-        self, user_id: int, *, deletion_time: datetime | None = None
+        self,
+        user_id: int,
+        deletion_time: datetime | None = None,
+        *,
+        raise_on_missing: bool = True,
     ) -> None:
         deletion_time = deletion_time or datetime.now(UTC)
         async with self._work_scoped_session() as session:
-            await session.execute(
-                update(User)
-                .where(User.id_ == user_id)
-                .values(deleted=True, time_deleted=deletion_time)
-            )
+            result: int | None = (
+                await session.execute(
+                    update(User)
+                    .where(User.id_ == user_id, User.time_deleted.isnot(None))
+                    .values(deleted=True, time_deleted=deletion_time)
+                    .returning(User.id_)
+                )
+            ).scalar_one_or_none()
+        if result is None and raise_on_missing:
+            raise ResourceDeletedError("User already deleted")
 
     async def get_full_user_profile(
         self, username: str, *, skip_deleted: bool = False

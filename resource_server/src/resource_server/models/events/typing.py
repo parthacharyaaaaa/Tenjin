@@ -8,6 +8,7 @@ from resource_server.models.database import Comment, Forum, Post, User
 from resource_server.models.events.data_classes import (
     CounterUpdateData,
     DownstreamDeletionData,
+    EmailData,
 )
 
 
@@ -28,6 +29,8 @@ type t_downstream_deletion_data = tuple[DownstreamDeletionData, ...]
 type t_downstream_deletion_data_mapping_type = MappingProxyType[
     EventName, t_downstream_deletion_data
 ]
+type t_event_email_data_mapping = MappingProxyType[EventName, tuple[EmailData, ...]]
+
 type t_deletable_entity = Post | User | Comment | Forum
 type t_deletable_parent_entity = Post | User | Forum
 type t_deletion_events = Literal[

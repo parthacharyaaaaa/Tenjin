@@ -116,6 +116,9 @@ class BusinessConfig(BaseModel):
     PAGINATION_CURSOR_LENGTH: Annotated[
         int, Field(ge=4), AfterValidator(_verify_b64_compatible)
     ]
+    EMAIL_ADDRESS: Annotated[
+        str, Field(min_length=4, max_length=254), BeforeValidator(lambda x: x.strip())
+    ]
 
 
 class JWKSConfig(BaseModel):

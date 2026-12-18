@@ -9,6 +9,7 @@ AUTH_SERVER_NAME="auth_server"
 POSTGRES_HOST="resource_server_database"
 POSTGRES_PORT=5432
 POSTGRES_DATABASE="resource_db"
+EMAIL_ADDRESS="no-reply@tenjin.org"
 
 
 [database.SQLALCHEMY]
