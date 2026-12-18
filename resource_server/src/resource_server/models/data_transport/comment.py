@@ -19,10 +19,6 @@ class CommentResult(AbstractDTO):
     reports: int
 
     resource_name: ClassVar[str] = Comment.__tablename__
-    COUNTER_FIELDS: ClassVar[tuple[str, ...]] = (
-        "score",
-        "reports",
-    )
 
     @classmethod
     def construct_from_orm(cls, obj: Comment, /, author_username: str) -> Self:

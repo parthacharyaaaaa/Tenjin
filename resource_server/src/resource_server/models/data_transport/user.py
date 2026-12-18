@@ -18,11 +18,6 @@ class UserResult(AbstractDTO):
     time_joined: datetime
     last_login: datetime
 
-    COUNTER_FIELDS: ClassVar[tuple[str, ...]] = (
-        "aura",
-        "total_posts",
-        "total_comments",
-    )
     resource_name: ClassVar[str] = User.__tablename__
 
 

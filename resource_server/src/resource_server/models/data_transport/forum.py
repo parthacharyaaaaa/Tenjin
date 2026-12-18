@@ -19,7 +19,6 @@ class ForumResult(AbstractDTO):
     created_at: datetime
     admin_count: int
 
-    COUNTER_FIELDS: ClassVar[tuple[str, ...]] = ("subscribers", "posts")
     resource_name: ClassVar[str] = Forum.__tablename__
 
 

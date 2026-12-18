@@ -15,7 +15,6 @@ class AnimeResult(AbstractDTO):
     genres: list[str]
     stream_links: dict[str, str]
 
-    COUNTER_FIELDS: ClassVar[tuple[str]] = ("members",)
     resource_name: ClassVar[str] = Anime.__tablename__
 
     @classmethod

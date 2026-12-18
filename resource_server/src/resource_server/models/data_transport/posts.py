@@ -26,7 +26,6 @@ class PostResult(AbstractDTO):
     closed: bool
     time_posted: datetime
 
-    COUNTER_FIELDS: ClassVar[tuple[str, ...]] = ("saves", "reports", "total_comments")
     resource_name: ClassVar[str] = Post.__tablename__
 
     @classmethod
